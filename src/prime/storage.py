@@ -1,5 +1,6 @@
 """Атомарное хранение срезов по дате отчёта в SQLite."""
 
+from contextlib import closing
 from datetime import date, datetime
 from decimal import Decimal
 import json
@@ -19,7 +20,8 @@ def save_snapshot(path, report_date: date, snapshot: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(snapshot, default=_json_default, ensure_ascii=False)
-    with sqlite3.connect(path) as conn:
+    # closing: на Windows незакрытое соединение держит файл (например, во временной папке тестов).
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS snapshots (report_date TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         conn.execute("INSERT INTO snapshots (report_date, payload) VALUES (?, ?) "
                      "ON CONFLICT(report_date) DO UPDATE SET payload = excluded.payload",
@@ -30,6 +32,6 @@ def read_snapshot(path, report_date: date) -> dict | None:
     # Не создаём пустую БД при попытке прочитать ещё не загруженный отчёт.
     if not Path(path).is_file():
         return None
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         row = conn.execute("SELECT payload FROM snapshots WHERE report_date = ?", (report_date.isoformat(),)).fetchone()
     return json.loads(row[0]) if row else None

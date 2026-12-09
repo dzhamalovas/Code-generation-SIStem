@@ -15,6 +15,7 @@ from prime.weather import fetch_weather
 logger = logging.getLogger(__name__)
 HISTORY_START = date(2025, 1, 6)
 HISTORY_END = date(2026, 8, 30)
+BASELINE_DAYS = 28  # история до окна отчёта для порогов полноты и аномалий
 
 
 def _schema(value: str) -> str:
@@ -102,8 +103,36 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
             FROM {s}.service_usage WHERE started_at >= :start AND started_at < :end GROUP BY 2
             ORDER BY 1, 2
         """,
+        # База для порогов аналитики: те же агрегаты за 28 дней до окна отчёта.
+        # Окно [baseline_start, start) целиком раньше D, данных из будущего нет.
+        "baseline_payments_daily": f"""
+            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day, status,
+                   COUNT(*) AS payment_count, COUNT(DISTINCT payment_id) AS unique_ids,
+                   COALESCE(SUM(amount), 0) AS amount,
+                   COUNT(*) FILTER (WHERE amount IS NULL OR amount <= 0) AS invalid_amounts
+            FROM {s}.payments WHERE paid_at >= :baseline_start AND paid_at < :start
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """,
+        "baseline_payments_hourly": f"""
+            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
+                   EXTRACT(HOUR FROM paid_at AT TIME ZONE 'UTC')::int AS hour,
+                   COUNT(*) AS payment_count
+            FROM {s}.payments WHERE paid_at >= :baseline_start AND paid_at < :start
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """,
+        "baseline_ended_subscriptions": f"""
+            SELECT (s.ended_at AT TIME ZONE 'UTC')::date AS day,
+                   COALESCE(c.acquisition_channel, 'без канала') AS channel,
+                   COUNT(*) AS subscriptions
+            FROM {s}.subscriptions s LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
+            WHERE s.ended_at >= :baseline_start AND s.ended_at < :start
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """,
     }
-    params = {"start": start, "middle": middle, "end": end, "lookback": start - timedelta(minutes=20)}
+    baseline_day = max(HISTORY_START, start_day - timedelta(days=BASELINE_DAYS))
+    baseline_start = datetime.combine(baseline_day, time.min, tzinfo=timezone.utc)
+    params = {"start": start, "middle": middle, "end": end, "lookback": start - timedelta(minutes=20),
+              "baseline_start": baseline_start}
     try:
         with engine.connect() as connection:
             # Один согласованный снимок на время чтения всех источников.
@@ -118,6 +147,7 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
             engine.dispose()
     result.update(report_date=report_date, start_date=start_day, end_date=report_date,
                   timezone="UTC", days=[start_day + timedelta(days=i) for i in range(14)],
+                  baseline_days=[baseline_day + timedelta(days=i) for i in range((start_day - baseline_day).days)],
                   assumptions={
                       "version": 1,
                       "payment_status": "Текущий статус считаем статусом на дату платежа; история изменений не подтверждена.",
