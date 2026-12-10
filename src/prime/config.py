@@ -10,6 +10,12 @@ import os
 
 from dotenv import find_dotenv, load_dotenv
 from sqlalchemy import Engine, create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
+
+class DatabaseConfigError(RuntimeError):
+    """Ошибка настройки, текст которой можно показать без раскрытия секрета."""
 
 
 def get_engine() -> Engine:
@@ -22,10 +28,21 @@ def get_engine() -> Engine:
 
     dsn = os.environ.get("PRIME_DSN")
     if not dsn:
-        raise RuntimeError(
+        raise DatabaseConfigError(
             "Не найдена переменная PRIME_DSN. "
             "Скопируйте .env.example в .env и впишите строку, "
             "которую выдал бот курса по команде /db."
         )
 
-    return create_engine(dsn)
+    try:
+        url = make_url(dsn)
+    except (ArgumentError, ValueError):
+        raise DatabaseConfigError(
+            "Некорректный формат PRIME_DSN. Скопируйте строку подключения целиком из /db бота курса в .env."
+        ) from None
+    if url.username == "ЛОГИН" or url.password == "ПАРОЛЬ":
+        raise DatabaseConfigError(
+            "В PRIME_DSN остались шаблонные ЛОГИН или ПАРОЛЬ. "
+            "Замените значение в .env полной строкой подключения из /db бота курса."
+        )
+    return create_engine(url)

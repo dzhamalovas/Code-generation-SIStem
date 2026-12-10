@@ -15,6 +15,9 @@ from prime.weather import fetch_weather
 logger = logging.getLogger(__name__)
 HISTORY_START = date(2025, 1, 6)
 HISTORY_END = date(2026, 8, 30)
+REPORT_WINDOW_DAYS = 14
+FIRST_REPORT_DATE = HISTORY_START + timedelta(days=REPORT_WINDOW_DAYS)
+LAST_REPORT_DATE = HISTORY_END + timedelta(days=1)
 BASELINE_DAYS = 28  # история до окна отчёта для порогов полноты и аномалий
 
 
@@ -27,9 +30,9 @@ def _schema(value: str) -> str:
 
 def collect_database(report_date: date, engine=None, schema: str = "prime") -> dict:
     """Агрегаты за 14 полных дней до report_date; последний день не включён."""
-    start_day = report_date - timedelta(days=14)
-    if start_day < HISTORY_START or report_date - timedelta(days=1) > HISTORY_END:
+    if not FIRST_REPORT_DATE <= report_date <= LAST_REPORT_DATE:
         raise ValueError("Для двух недель отчёта не хватает доступной истории")
+    start_day = report_date - timedelta(days=REPORT_WINDOW_DAYS)
     start = datetime.combine(start_day, time.min, tzinfo=timezone.utc)
     end = datetime.combine(report_date, time.min, tzinfo=timezone.utc)
     middle = end - timedelta(days=7)
@@ -146,7 +149,7 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
         if own_engine:
             engine.dispose()
     result.update(report_date=report_date, start_date=start_day, end_date=report_date,
-                  timezone="UTC", days=[start_day + timedelta(days=i) for i in range(14)],
+                  timezone="UTC", days=[start_day + timedelta(days=i) for i in range(REPORT_WINDOW_DAYS)],
                   baseline_days=[baseline_day + timedelta(days=i) for i in range((start_day - baseline_day).days)],
                   assumptions={
                       "version": 1,
@@ -163,12 +166,19 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
     return result
 
 
+def collect_snapshot(report_date: date, engine=None, schema="prime") -> dict:
+    """Получить срез из учебной базы и внешних источников."""
+    snapshot = collect_database(report_date, engine=engine, schema=schema)
+    start = report_date - timedelta(days=REPORT_WINDOW_DAYS)
+    snapshot["external"] = fetch_usd_rate(report_date - timedelta(days=1))
+    snapshot["weather"] = fetch_weather(start, report_date)
+    snapshot["calendar"] = fetch_calendar(start, report_date)
+    return snapshot
+
+
 def load_snapshot(report_date: date, path="data/prime.sqlite3", engine=None, schema="prime") -> dict:
     """Загрузить и атомарно сохранить срез; сбой внешнего API не блокирует данные ПРАЙМ."""
-    snapshot = collect_database(report_date, engine=engine, schema=schema)
-    snapshot["external"] = fetch_usd_rate(report_date - timedelta(days=1))
-    snapshot["weather"] = fetch_weather(report_date - timedelta(days=14), report_date)
-    snapshot["calendar"] = fetch_calendar(report_date - timedelta(days=14), report_date)
+    snapshot = collect_snapshot(report_date, engine=engine, schema=schema)
     save_snapshot(path, report_date, snapshot)
     logger.info("Срез отчёта за %s сохранён; ЦБ: %s; Open-Meteo: %s; календарь: %s", report_date,
                 snapshot["external"]["status"], snapshot["weather"]["status"], snapshot["calendar"]["status"])
