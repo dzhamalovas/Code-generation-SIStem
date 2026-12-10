@@ -3,17 +3,21 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date
 from decimal import Decimal
 import io
+import json
 import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from analytics_fixtures import make_snapshot
 from prime.analysis import read_analysis
 from prime.cli import main, replay
 from prime.data import collect_database
+from prime.reporting import format_report
+from prime.telegram_format import format_telegram_alert
 from prime.storage import read_snapshot
 
 
@@ -181,3 +185,158 @@ class CommandTests(TestCase):
                     self.assertIn(expected, error)
                     self.assertNotIn("secret", error + "\n".join(logs.output))
         engine.assert_not_called()
+
+    def test_report_with_telegram_sends_once_and_can_save_a_file(self):
+        target = self.storage.parent.parent / "reports" / "2026-06-10.txt"
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        response = b'{"ok": true, "result": {"message_id": 7, "chat": {"id": 42}}}'
+        self.weather.return_value = {"status": "unavailable"}
+        args = ("report", "--date", "2026-06-10", "--telegram", "--output", str(target))
+        with patch("prime.telegram.urlopen", return_value=io.BytesIO(response)) as send:
+            self.assertEqual(self.command("report", "--date", "2026-06-10")[0], 0)
+            send.assert_not_called()
+            self.assertIn("отправлен в Telegram", self.command(*args)[1])
+            self.assertIn("уже отправлен в Telegram", self.command(*args)[1])
+            send.assert_called_once()
+            request = send.call_args.args[0]
+            sent = json.loads(request.data)
+        self.assertEqual(sent["chat_id"], 42)
+        self.assertEqual(sent["parse_mode"], "HTML")
+        telegram = sent["text"]
+        full = target.read_text(encoding="utf-8")
+        self.assertEqual(full, format_report(read_analysis(self.storage, date(2026, 6, 10))) + "\n")
+        self.assertIn("Допущения и ограничения", full)
+        self.assertNotIn("Допущения и ограничения", telegram)
+        self.assertIn("<b>ПРАЙМ · отчёт за 10 июня 2026</b>", telegram)
+        self.assertIn("Недоступно — Open-Meteo", telegram)
+        day_and_week, factors = telegram.split("<b>Вклад в изменение за неделю</b>")
+        day, week = day_and_week.split("<b>Неделя ·")
+        expected_labels = [
+            "Сумма успешных платежей", "Успешных платежей", "Средний платёж",
+            "Платящие подписки", "Доля неуспешных платежей", "Завершённые подписки",
+        ]
+        for block in (day, week):
+            lines = [line for line in block.splitlines() if line.startswith("• ")]
+            self.assertEqual([line.removeprefix("• ").split(" — ", 1)[0] for line in lines], expected_labels)
+            self.assertTrue(all(" (" in line for line in lines))
+        self.assertEqual(sum(line.startswith("• ") for line in factors.splitlines()), 3)
+        self.assertNotIn("производственный календарь", telegram)
+        self.assertLess(len(telegram), len(full))
+        self.assertEqual(self.query("SELECT status, message_id FROM telegram_reports"), [("sent", 7)])
+
+    def test_failed_telegram_send_keeps_analysis_and_allows_retry(self):
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        error = HTTPError("https://api.telegram.org/bot123:fake-token/sendMessage", 429, "", {}, None)
+        args = ("report", "--date", "2026-06-10", "--telegram")
+        with self.assertLogs("prime", level="INFO") as logs:
+            with patch("prime.telegram.urlopen", side_effect=error):
+                code, _, stderr = self.command(*args)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 429", stderr)
+        self.assertNotIn("fake-token", stderr + "\n".join(logs.output))
+        self.assertIsNotNone(read_analysis(self.storage, date(2026, 6, 10)))
+        self.assertEqual(self.query("SELECT status FROM telegram_reports"), [("failed",)])
+        response = b'{"ok": true, "result": {"message_id": 8, "chat": {"id": 42}}}'
+        with patch("prime.telegram.urlopen", return_value=io.BytesIO(response)):
+            self.assertEqual(self.command(*args)[0], 0)
+        self.assertEqual(self.query("SELECT status, message_id FROM telegram_reports"), [("sent", 8)])
+
+    def test_telegram_timeout_does_not_send_a_second_message(self):
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        args = ("report", "--date", "2026-06-10", "--telegram")
+        with patch("prime.telegram.urlopen", side_effect=TimeoutError("fake-token")) as send:
+            code, _, stderr = self.command(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("Доставка не подтверждена", stderr)
+            self.assertNotIn("fake-token", stderr)
+            self.assertEqual(self.command(*args)[0], 1)
+            send.assert_called_once()
+        self.assertEqual(self.query("SELECT status FROM telegram_reports"), [("uncertain",)])
+        self.assertIsNotNone(read_analysis(self.storage, date(2026, 6, 10)))
+
+    def test_report_with_telegram_requires_settings_before_loading(self):
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="", PRIME_TELEGRAM_CHAT_ID="")
+        code, _, stderr = self.command("report", "--date", "2026-06-10", "--telegram")
+        self.assertEqual(code, 1)
+        self.assertIn("PRIME_TELEGRAM_BOT_TOKEN", stderr)
+        self.database.assert_not_called()
+
+
+    def test_alert_is_separate_and_repeated_report_does_not_send_it_again(self):
+        target = self.storage.parent.parent / "reports" / "2026-08-23.txt"
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        replies = [io.BytesIO(json.dumps({
+            "ok": True, "result": {"message_id": message_id, "chat": {"id": 42}},
+        }).encode()) for message_id in (31, 32, 33)]
+        args = ("report", "--date", "2026-08-23", "--telegram", "--output", str(target))
+        with patch("prime.telegram.urlopen", side_effect=replies) as send:
+            first = self.command(*args)
+            self.assertEqual(first[0], 0, first[2])
+            self.assertEqual(send.call_count, 2)
+            repeated = self.command(*args)
+            self.assertEqual(repeated[0], 0, repeated[2])
+            self.assertIn("Алёрт уже отправлен", repeated[1])
+            self.assertEqual(send.call_count, 2)
+            follow_up = self.command("report", "--date", "2026-08-24", "--telegram")
+            self.assertEqual(follow_up[0], 0, follow_up[2])
+            self.assertEqual(send.call_count, 3)
+
+        report, alert, next_report = [json.loads(call.args[0].data)["text"] for call in send.call_args_list]
+        self.assertIn("ПРАЙМ · отчёт за 23 августа 2026", report)
+        self.assertNotIn("Резкий рост завершений подписок", report)
+        self.assertIn("<b>ПРАЙМ · Резкий рост завершений подписок</b>", alert)
+        self.assertIn("22 августа UTC", alert)
+        self.assertIn("<b>13 967</b> завершений", alert)
+        self.assertIn("<code>partner_telecom</code>", alert)
+        self.assertIn("Проверьте расторжения и массовые отключения", alert)
+        self.assertNotIn("ended_at", alert)
+        self.assertIn("ПРАЙМ · отчёт за 24 августа 2026", next_report)
+        self.assertIn("Резкий рост завершений подписок", target.read_text(encoding="utf-8"))
+        self.assertEqual(self.query("SELECT incident_id, status, message_id FROM telegram_alerts"),
+                         [("business:ended_spike@2026-08-23", "sent", 32)])
+
+    def test_incomplete_day_sends_a_separate_data_quality_alert(self):
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        replies = [io.BytesIO(json.dumps({
+            "ok": True, "result": {"message_id": i, "chat": {"id": 42}},
+        }).encode()) for i in (38, 39)]
+        with patch("prime.telegram.urlopen", side_effect=replies) as send:
+            code, _, error = self.command("report", "--date", "2026-08-31", "--telegram")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(send.call_count, 2)
+        report, alert = [json.loads(call.args[0].data)["text"] for call in send.call_args_list]
+        self.assertIn("данные недостоверны", report)
+        self.assertIn("ПРАЙМ · Данные недостоверны", alert)
+        self.assertIn("2026-08-30", alert)
+        self.assertNotIn("Бизнес-аномалия", alert)
+
+    def test_retry_after_rejected_alert_does_not_resend_confirmed_report(self):
+        self.env.update(PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        report_reply = b'{"ok": true, "result": {"message_id": 41, "chat": {"id": 42}}}'
+        alert_reply = b'{"ok": true, "result": {"message_id": 42, "chat": {"id": 42}}}'
+        rejection = HTTPError("https://api.telegram.org/bot123:fake-token/sendMessage", 429, "", {}, None)
+        args = ("report", "--date", "2026-08-23", "--telegram")
+        with patch("prime.telegram.urlopen", side_effect=[
+            io.BytesIO(report_reply), rejection, io.BytesIO(alert_reply),
+        ]) as send:
+            code, _, error = self.command(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("Резкий рост завершений подписок", error)
+            self.assertIn("HTTP 429", error)
+            self.assertNotIn("fake-token", error)
+            self.assertEqual(self.query("SELECT status, message_id FROM telegram_reports"), [("sent", 41)])
+            self.assertEqual(self.query("SELECT status, message_id FROM telegram_alerts"), [("failed", None)])
+            self.assertEqual(self.command(*args)[0], 0)
+            self.assertEqual(send.call_count, 3)
+        self.assertEqual(self.query("SELECT status, message_id FROM telegram_alerts"), [("sent", 42)])
+
+    def test_telegram_alert_escapes_analytics_text_in_html(self):
+        day = date(2026, 8, 23)
+        self.assertEqual(self.command("report", "--date", str(day))[0], 0)
+        result = read_analysis(self.storage, day)
+        alert = result["alerts_to_send"][0]
+        alert["title"] = "Аномалия <партнёра>"
+        alert["details"]["channels"][0]["channel"] = "A&B <test>"
+        report = format_telegram_alert(result, alert)
+        self.assertIn("<b>ПРАЙМ · Аномалия &lt;партнёра&gt;</b>", report)
+        self.assertIn("<code>A&amp;B &lt;test&gt;</code>", report)
