@@ -340,3 +340,43 @@ class CommandTests(TestCase):
         report = format_telegram_alert(result, alert)
         self.assertIn("<b>ПРАЙМ · Аномалия &lt;партнёра&gt;</b>", report)
         self.assertIn("<code>A&amp;B &lt;test&gt;</code>", report)
+
+
+    def test_replay_does_not_repeat_existing_delivery_and_sends_next_date(self):
+        self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",
+                        PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        replies = [io.BytesIO(json.dumps({
+            "ok": True, "result": {"message_id": message_id, "chat": {"id": 42}},
+        }).encode()) for message_id in (51, 52)]
+        with patch("prime.telegram.urlopen", side_effect=replies) as send:
+            self.assertEqual(self.command("report", "--date", "2026-06-10", "--telegram")[0], 0)
+            code, output, error = self.command("replay", "--telegram")
+            self.assertEqual(code, 0, error)
+            self.assertIn("Отчёт за 2026-06-10 уже отправлен", output)
+            self.assertEqual(send.call_count, 1)
+            code, output, error = self.command("replay", "--telegram")
+            self.assertEqual(code, 0, error)
+            self.assertIn("Отчёт за 2026-06-11 отправлен", output)
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.query("SELECT last_completed FROM replay_progress"), [("2026-06-11",)])
+        self.assertEqual(self.query("SELECT report_date, message_id FROM telegram_reports ORDER BY report_date"),
+                         [("2026-06-10", 51), ("2026-06-11", 52)])
+
+    def test_replay_telegram_failure_preserves_result_and_progress(self):
+        self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",
+                        PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
+        response = b'{"ok": true, "result": {"message_id": 53, "chat": {"id": 42}}}'
+        failure = HTTPError("https://api.telegram.org/bot123:fake-token/sendMessage", 429, "", {}, None)
+        with patch("prime.telegram.urlopen", side_effect=[failure, io.BytesIO(response)]) as send:
+            code, _, error = self.command("replay", "--telegram")
+            self.assertEqual(code, 1)
+            self.assertIn("HTTP 429", error)
+            self.assertNotIn("fake-token", error)
+            self.assertIsNotNone(read_analysis(self.storage, date(2026, 6, 10)))
+            self.assertEqual(self.query("SELECT last_completed FROM replay_progress"), [("2026-06-10",)])
+            self.assertEqual(self.query("SELECT status FROM telegram_reports"), [("failed",)])
+
+            self.assertEqual(self.command("report", "--date", "2026-06-10", "--telegram")[0], 0)
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.query("SELECT status, message_id FROM telegram_reports"), [("sent", 53)])
+        self.assertEqual(self.query("SELECT last_completed FROM replay_progress"), [("2026-06-10",)])

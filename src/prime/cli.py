@@ -85,6 +85,7 @@ def replay(conn: sqlite3.Connection, schema: str) -> dict | None:
         result = process_date(conn, day, schema)
         save_replay_progress(conn, day)
     log_saved(result)
+    logger.info("Прогресс replay сохранён за %s", day)
     return result
 
 
@@ -127,8 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="Сформировать отчёт за указанную дату")
     report.add_argument("--date", required=True, type=report_date, help="Дата отчёта, ГГГГ-ММ-ДД")
     report.add_argument("--output", type=Path, help="Записать текстовый отчёт в файл")
-    report.add_argument("--telegram", action="store_true", help="Отправить отчёт и новые алёрты в Telegram")
     replay_command = commands.add_parser("replay", help="Обработать следующую дату истории")
+    for command in (report, replay_command):
+        command.add_argument("--telegram", action="store_true", help="Отправить отчёт и новые алёрты в Telegram")
     backfill = commands.add_parser("backfill", help="Пересчитать период и сохранить результаты в SQLite")
     backfill.add_argument("--start", required=True, type=report_date, help="Первая дата отчёта включительно")
     backfill.add_argument("--end", required=True, type=report_date, help="Последняя дата отчёта включительно")
@@ -156,8 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(filename=LOG_FILE, level=logging.INFO, encoding="utf-8",
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-        logger.info("Запуск команды %s", args.command)
-        telegram = TelegramSettings.from_env() if args.command == "report" and args.telegram else None
+        source = " через launchd" if os.environ.get("PRIME_LAUNCH_SOURCE") == "launchd" else ""
+        logger.info("Запуск команды %s%s", args.command, source)
+        telegram = TelegramSettings.from_env() if getattr(args, "telegram", False) else None
         args.storage.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(args.storage)) as conn:
             if args.command == "backfill":
