@@ -24,6 +24,10 @@ def number(metric: str, value, *, change: bool = False) -> str:
     return format(value, f"{sign},.{digits}f").replace(",", " ").replace(".", ",") + unit
 
 
+def sber_percent(value: str) -> str:
+    return format(Decimal(value), "+.2f").replace(".", ",")
+
+
 def show_value(metric: str, entry: dict) -> str:
     if entry["status"] == "unreliable":
         return "данные недостоверны"
@@ -89,6 +93,16 @@ def format_report(result: dict) -> str:
     for label, key in (("Open-Meteo", "weather_status"), ("Производственный календарь", "calendar_status")):
         status = "данные получены" if sources[key] == "ok" else "данные недоступны"
         lines.append(f"- {label} — {status}.")
+    sber = sources.get("sberindex") or {"status": "missing"}
+    if sber["status"] in ("ok", "retrospective"):
+        lines.append(f"- СберИндекс: продовольствие, неделя до {sber['week_end']} — "
+                     f"{sber_percent(sber['change_yoy_percent'])} % к сопоставимой неделе прошлого года; "
+                     f"версия получена {sber['observed_at']}.")
+        if sber["status"] == "retrospective":
+            lines.append("  Внимание: ретроспективные данные получены после даты отчёта; "
+                         "в то время значение могло быть неизвестно или отличаться из-за пересмотра.")
+    else:
+        lines.append("- СберИндекс — нет данных за подходящий период.")
 
     lines.append("\nДопущения и ограничения")
     lines.extend(f"- {text}" for text in result["limitations"])

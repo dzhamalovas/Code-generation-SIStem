@@ -13,6 +13,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "sqlalchemy>=2.0",
     "streamlit>=1.68",
+    "truststore>=0.10.5",
 ]
 
 [project.scripts]
