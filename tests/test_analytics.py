@@ -181,10 +181,10 @@ class QualityChecksTests(unittest.TestCase):
         self.assertEqual(checks["known_statuses"].status, "fail")
 
     def test_possible_duplicates_warn_without_excluding(self):
-        checks, unreliable = self.checks(duplicates=200)
+        checks, unreliable = self.checks(duplicates=60)  # ≈1 % успешных
         self.assertEqual(checks["possible_duplicates"].status, "warn")
         self.assertNotIn(self.day, unreliable)
-        result = run("2026-06-10", {self.day: {"duplicates": 200}})
+        result = run("2026-06-10", {self.day: {"duplicates": 60}})
         self.assertEqual(result["metrics"]["day"]["revenue"]["status"], "warning")
         self.assertIsNotNone(result["metrics"]["day"]["revenue"]["value"])
 
@@ -286,3 +286,105 @@ class StorageInterfaceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DataManipulationTests(unittest.TestCase):
+    """Подложные дефекты данных: система говорит «проблема данных», а не «бизнес-событие».
+
+    Анализируемый день — 09.06.2026 (отчёт за 10.06), обычный по всем прочим признакам.
+    """
+
+    report, day = "2026-06-10", date(2026, 6, 9)
+
+    def analyze_day(self, **override):
+        return run(self.report, {self.day: override})
+
+    def assert_data_problem_not_business(self, result, check_id, status="fail"):
+        checks = checks_by_id(result)
+        self.assertEqual(checks[check_id]["status"], status, checks[check_id]["message"])
+        self.assertEqual(triggered(result, "business"), [], "дефект данных выдан за бизнес-событие")
+        data = triggered(result, "data_quality")
+        self.assertEqual(len(data), 1)
+        self.assertIn(check_id, data[0]["details"]["checks"])
+        if status == "fail":
+            self.assertFalse(result["target_day_reliable"])
+            self.assertIsNone(result["metrics"]["day"]["revenue"]["value"])
+
+    def test_normal_day_new_checks_pass(self):
+        checks = checks_by_id(run(self.report))
+        for check_id in ("amounts_plausible", "ended_integrity", "known_channels", "other_sources"):
+            self.assertEqual(checks[check_id]["status"], "pass", checks[check_id]["message"])
+        self.assertIn("пересекающихся пар", checks["amounts_plausible"]["message"])
+
+    def test_mass_duplicate_charges_make_day_unreliable(self):
+        result = self.analyze_day(duplicates=400, volume_multiplier=1.06)
+        self.assert_data_problem_not_business(result, "possible_duplicates")
+        self.assertIn("₽", checks_by_id(result)["possible_duplicates"]["message"])
+
+    def test_day_loaded_twice_with_new_ids_is_not_revenue_growth(self):
+        result = self.analyze_day(volume_multiplier=2.0)
+        self.assert_data_problem_not_business(result, "day_completeness")
+        self.assertIn("повторная загрузка", checks_by_id(result)["day_completeness"]["message"])
+
+    def test_hole_inside_the_day_is_incomplete(self):
+        # Минус три часа посреди суток: объём ≈85 %, хвост суток цел — старые проверки молчат.
+        result = self.analyze_day(gap_hours=(10, 11, 12))
+        self.assert_data_problem_not_business(result, "day_completeness")
+        self.assertIn("провал платежей в 10:00–13:00", checks_by_id(result)["day_completeness"]["message"])
+
+    def test_extra_zero_in_amounts(self):
+        result = self.analyze_day(outliers=40, outlier_amount=3250)
+        self.assert_data_problem_not_business(result, "amounts_plausible")
+
+    def test_single_huge_payment(self):
+        result = self.analyze_day(outliers=1, outlier_amount=1_000_000)
+        self.assert_data_problem_not_business(result, "amounts_plausible")
+        self.assertIn("1000000", checks_by_id(result)["amounts_plausible"]["message"])
+
+    def test_amounts_off_price_list_warn(self):
+        result = self.analyze_day(non_tariff_share=0.08)
+        checks = checks_by_id(result)
+        self.assertEqual(checks["amounts_plausible"]["status"], "warn")
+        self.assertTrue(result["target_day_reliable"])
+        self.assertEqual(result["metrics"]["day"]["revenue"]["status"], "warning")
+
+    def test_fan_out_of_subscriptions_is_not_mass_churn(self):
+        result = self.analyze_day(ended_dupes=12_000)
+        self.assert_data_problem_not_business(result, "ended_integrity")
+
+    def test_reversed_subscription_intervals_warn(self):
+        result = self.analyze_day(ended_reversed=60)
+        self.assertEqual(checks_by_id(result)["ended_integrity"]["status"], "warn")
+        self.assertTrue(result["target_day_reliable"])
+
+    def test_unknown_channel_value_warns(self):
+        result = self.analyze_day(channel_name="partner-telecom")
+        checks = checks_by_id(result)
+        self.assertEqual(checks["known_channels"]["status"], "warn")
+        self.assertIn("partner-telecom", checks["known_channels"]["message"])
+
+    def test_partial_transactions_and_invalid_rows_warn(self):
+        for override, text in (({"tx_ratio": 0.4}, "транзакций 40%"),
+                               ({"tx_invalid_share": 0.05}, "покупок с суммой < 0")):
+            result = self.analyze_day(**override)
+            check = checks_by_id(result)["other_sources"]
+            self.assertEqual(check["status"], "warn")
+            self.assertIn(text, check["message"])
+            self.assertTrue(result["target_day_reliable"])
+            self.assertEqual(triggered(result, "business"), [])
+
+    def test_defect_in_baseline_does_not_poison_thresholds(self):
+        # Двойная загрузка за 3 недели до отчёта: день исключён из базы, обычный день — без тревог.
+        result = run(self.report, {date(2026, 5, 19): {"volume_multiplier": 2.0}})
+        self.assertEqual(triggered(result), [])
+
+    def test_old_snapshot_without_new_fields_skips_new_checks(self):
+        snapshot = make_snapshot(date.fromisoformat(self.report))
+        for key in ("payment_amounts", "ended_keys", "baseline_payment_amounts", "baseline_ended_keys",
+                    "tariff_overlaps"):
+            snapshot.pop(key)
+        result = analyze(snapshot)[0]
+        checks = checks_by_id(result)
+        self.assertEqual(checks["amounts_plausible"]["status"], "skipped")
+        self.assertEqual(checks["ended_integrity"]["status"], "skipped")
+        self.assertEqual(triggered(result), [])

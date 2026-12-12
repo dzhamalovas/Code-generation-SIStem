@@ -71,7 +71,7 @@ class DataTests(unittest.TestCase):
         _, params = engine.connection.calls[0]
         self.assertEqual(params['baseline_start'], datetime(2026, 7, 13, tzinfo=timezone.utc))
         baseline_sql = [sql for sql, _ in engine.connection.calls if ':baseline_start' in sql]
-        self.assertEqual(len(baseline_sql), 3)
+        self.assertEqual(len(baseline_sql), 6)
         self.assertTrue(all('< :start' in sql for sql in baseline_sql))
         # В начале истории база укорачивается, а не выходит за 6 января 2025.
         early = collect_database(date(2025, 1, 20), engine=FakeEngine())

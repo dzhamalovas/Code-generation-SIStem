@@ -23,7 +23,8 @@ from prime.quality import FAIL, WARN, CheckResult
 from prime.thresholds import AnalyticsConfig
 
 MAD_SCALE = 1.4826
-DATA_ALERT_CHECKS_WARN = {"possible_duplicates", "payment_links", "expected_dates"}
+DATA_ALERT_CHECKS_WARN = {"possible_duplicates", "payment_links", "expected_dates", "amounts_plausible",
+                          "ended_integrity", "known_channels", "other_sources"}
 
 
 @dataclass

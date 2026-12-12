@@ -21,7 +21,9 @@ from pathlib import Path
 from sqlalchemy import text
 
 from prime.config import get_engine
-from prime.data import BASELINE_DAYS, HISTORY_END, HISTORY_START, _schema
+from prime.data import (BASELINE_DAYS, HISTORY_END, HISTORY_START, _schema, ended_keys_sql,
+                        payment_amounts_sql, possible_duplicates_sql, source_counts_sql,
+                        tariff_overlaps_sql)
 from prime.storage import _json_default
 
 logger = logging.getLogger(__name__)
@@ -61,34 +63,19 @@ def _queries(s: str) -> dict[str, str]:
             LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
             WHERE p.paid_at >= :start AND p.paid_at < :end GROUP BY 1 ORDER BY 1
         """,
-        "possible_duplicates": f"""
-            WITH ranked AS (
-                SELECT paid_at, LAG(paid_at) OVER (
-                    PARTITION BY subscription_id, amount ORDER BY paid_at, payment_id
-                ) AS previous_at
-                FROM {s}.payments WHERE status = 'success'
-                  AND paid_at >= :lookback AND paid_at < :end
-            )
-            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
-                   COUNT(*) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes') AS possible_duplicates
-            FROM ranked WHERE paid_at >= :start GROUP BY 1 ORDER BY 1
-        """,
+        "possible_duplicates": possible_duplicates_sql(s),
         "ended_subscriptions": f"""
             SELECT (s.ended_at AT TIME ZONE 'UTC')::date AS day,
-                   COALESCE(c.acquisition_channel, 'без канала') AS channel,
+                   COALESCE(NULLIF(LOWER(BTRIM(c.acquisition_channel)), ''), 'без канала') AS channel,
                    COUNT(*) AS subscriptions
             FROM {s}.subscriptions s LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
             WHERE s.ended_at >= :start AND s.ended_at < :end
             GROUP BY 1, 2 ORDER BY 1, 2
         """,
-        "source_counts": f"""
-            SELECT 'transactions' AS source, (occurred_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS count
-            FROM {s}.transactions WHERE occurred_at >= :start AND occurred_at < :end GROUP BY 2
-            UNION ALL
-            SELECT 'service_usage', (started_at AT TIME ZONE 'UTC')::date, COUNT(*)
-            FROM {s}.service_usage WHERE started_at >= :start AND started_at < :end GROUP BY 2
-            ORDER BY 1, 2
-        """,
+        "source_counts": source_counts_sql(s, "start", "end"),
+        "payment_amounts": payment_amounts_sql(s, "start", "end"),
+        "ended_keys": ended_keys_sql(s, "start", "end"),
+        "tariff_overlaps": tariff_overlaps_sql(s),
         # Уникальные платящие подписки за 7 дней, заканчивающихся днём week_end
         # включительно: и предыдущая, и текущая неделя любого отчёта — такое окно.
         "paying_weekly_rolling": f"""
@@ -160,7 +147,9 @@ def snapshot_from_history(history: dict, report_date: date) -> dict:
     base = {d.isoformat() for d in baseline}
 
     def pick(name, days):
-        return [dict(r) for r in history[name] if r["day"] in days]  # копии: срез не меняет историю
+        # Копии: срез не меняет историю. Кэш старой версии без поля — пустой список
+        # (проверка тогда пропускается); перечитать: python -m prime.calibrate --refresh.
+        return [dict(r) for r in history.get(name, []) if r["day"] in days]
 
     weekly = {r["week_end"]: r["paying_subscriptions"] for r in history["paying_weekly_rolling"]}
     periods = []
@@ -180,6 +169,11 @@ def snapshot_from_history(history: dict, report_date: date) -> dict:
         "baseline_payments_daily": pick("payments_daily", base),
         "baseline_payments_hourly": pick("payments_hourly", base),
         "baseline_ended_subscriptions": pick("ended_subscriptions", base),
+        "payment_amounts": pick("payment_amounts", win), "ended_keys": pick("ended_keys", win),
+        "baseline_source_counts": pick("source_counts", base),
+        "baseline_payment_amounts": pick("payment_amounts", base),
+        "baseline_ended_keys": pick("ended_keys", base),
+        "tariff_overlaps": [dict(r) for r in history.get("tariff_overlaps", [])],
         "external": {"status": "not_requested"}, "weather": {"status": "not_requested"},
         "calendar": {"status": "not_requested"},
         "assumptions": {"version": 1, "note": "срез нарезан из истории для калибровки"},

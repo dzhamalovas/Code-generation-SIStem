@@ -33,7 +33,8 @@ from prime.thresholds import AnalyticsConfig
 COMPARED_KEYS = ("days", "baseline_days", "payments_daily", "payments_hourly", "payments_daily_keys",
                  "payment_links", "possible_duplicates", "ended_subscriptions", "source_counts",
                  "paying_subscriptions_weekly", "baseline_payments_daily", "baseline_payments_hourly",
-                 "baseline_ended_subscriptions")
+                 "baseline_ended_subscriptions", "payment_amounts", "ended_keys", "tariff_overlaps",
+                 "baseline_source_counts", "baseline_payment_amounts", "baseline_ended_keys")
 
 
 def _canonical(rows):
