@@ -3,7 +3,7 @@
 from datetime import date
 from html import escape
 
-from prime.reporting import MONEY_METRICS, REPORT_METRICS, number, show_change
+from prime.reporting import MONEY_METRICS, REPORT_METRICS, number, sber_percent, show_change
 
 
 MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня",
@@ -101,6 +101,16 @@ def format_telegram_report(result: dict) -> str:
         lines.extend(("", f"Курс ЦБ — {rate} ₽ за доллар{suffix}."))
     if unavailable:
         lines.extend(("", "⚠️ Недоступно — " + ", ".join(unavailable) + "."))
+    sber = sources.get("sberindex") or {"status": "missing"}
+    if sber["status"] in ("ok", "retrospective"):
+        lines.extend(("", f"СберИндекс: продовольствие за неделю до {escape(sber['week_end'])} — "
+                      f"{escape(sber_percent(sber['change_yoy_percent']))}% к сопоставимой неделе прошлого года. "
+                      f"Версия получена {escape(sber['observed_at'])}."))
+        if sber["status"] == "retrospective":
+            lines.append("⚠️ Ретроспективные данные получены после даты отчёта: "
+                         "значение тогда могло быть неизвестно или отличаться из-за пересмотра.")
+    else:
+        lines.extend(("", "СберИндекс: нет данных за подходящий период."))
     return "\n".join(lines)
 
 

@@ -15,6 +15,7 @@ from prime.analysis import analyze, write_analysis
 from prime.config import DatabaseConfigError
 from prime.data import FIRST_REPORT_DATE, LAST_REPORT_DATE, collect_snapshot
 from prime.reporting import format_report, write_report
+from prime.sberindex import SberIndexError, download_weekly, report_context, store_vintage
 from prime.storage import read_snapshot_from, write_snapshot
 from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report
 from prime.telegram_format import format_telegram_alert, format_telegram_report
@@ -41,6 +42,7 @@ def process_date(conn: sqlite3.Connection, day: date, schema: str) -> dict:
     """Загрузить срез и записать аналитику внутри уже начатой транзакции."""
     logger.info("Начата обработка отчёта за %s", day)
     snapshot = collect_snapshot(day, schema=schema)
+    snapshot["sberindex"] = report_context(conn, day)
     write_snapshot(conn, day, snapshot)
     # Аналитика читает тот же JSON-формат, который использует отдельный модуль analysis.
     snapshot = read_snapshot_from(conn, day)
@@ -134,6 +136,9 @@ def build_parser() -> argparse.ArgumentParser:
     backfill = commands.add_parser("backfill", help="Пересчитать период и сохранить результаты в SQLite")
     backfill.add_argument("--start", required=True, type=report_date, help="Первая дата отчёта включительно")
     backfill.add_argument("--end", required=True, type=report_date, help="Последняя дата отчёта включительно")
+    sber = commands.add_parser("sber-sync", help="Сохранить текущую выгрузку СберИндекса")
+    sber.add_argument("--file", type=Path, help="Импортировать уже скачанный CSV вместо запроса")
+    sber.add_argument("--storage", type=Path, default=Path("data/prime.sqlite3"), help="Путь к SQLite")
     for command in (report, replay_command, backfill):
         command.add_argument("--storage", type=Path, default=Path("data/prime.sqlite3"), help="Путь к SQLite")
         command.add_argument("--schema", default=os.environ.get("PRIME_SCHEMA", "prime"), help="Схема учебной базы")
@@ -160,6 +165,14 @@ def main(argv: list[str] | None = None) -> int:
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         source = " через launchd" if os.environ.get("PRIME_LAUNCH_SOURCE") == "launchd" else ""
         logger.info("Запуск команды %s%s", args.command, source)
+        if args.command == "sber-sync":
+            raw = args.file.read_bytes() if args.file else download_weekly()
+            args.storage.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(args.storage)) as conn, conn:
+                saved = store_vintage(conn, raw)
+            logger.info("СберИндекс сохранён: %s строк, время получения %s", saved["rows"], saved["observed_at"])
+            print(f"СберИндекс: сохранено {saved['rows']} строк; версия получена {saved['observed_at']}.")
+            return 0
         telegram = TelegramSettings.from_env() if getattr(args, "telegram", False) else None
         args.storage.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(args.storage)) as conn:
@@ -195,6 +208,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except TelegramError as exc:
         logger.error("Команда %s не завершила отправку в Telegram (%s)", args.command, type(exc).__name__)
+        print(str(exc), file=sys.stderr)
+        return 1
+    except SberIndexError as exc:
+        logger.error("СберИндекс: %s", exc)
         print(str(exc), file=sys.stderr)
         return 1
     except Exception as exc:

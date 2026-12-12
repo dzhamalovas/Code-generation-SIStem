@@ -141,6 +141,7 @@ def analyze(snapshot: dict, cfg: AnalyticsConfig | None = None, conn: sqlite3.Co
             "cbr": snapshot.get("external"),
             "weather_status": (snapshot.get("weather") or {}).get("status"),
             "calendar_status": (snapshot.get("calendar") or {}).get("status"),
+            "sberindex": snapshot.get("sberindex") or {"status": "missing"},
             "note": "Погода и календарь — исследовательский контекст: историческая доступность их версий "
                     "не подтверждена, в правилах аномалий не используются.",
         },
