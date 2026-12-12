@@ -28,6 +28,99 @@ def _schema(value: str) -> str:
     return '"' + value + '"'
 
 
+# Запросы ниже общие для загрузчика и для истории калибровки (prime.history):
+# одинаковый текст гарантирует, что нарезка истории совпадает со срезом.
+# lo и hi — имена параметров границ полуоткрытого интервала [lo, hi).
+
+def possible_duplicates_sql(s: str) -> str:
+    """Повторные успешные списания: та же подписка и сумма менее чем через 20 минут (С3)."""
+    return f"""
+        WITH ranked AS (
+            SELECT paid_at, amount, LAG(paid_at) OVER (
+                PARTITION BY subscription_id, amount ORDER BY paid_at, payment_id
+            ) AS previous_at
+            FROM {s}.payments WHERE status = 'success'
+              AND paid_at >= :lookback AND paid_at < :end
+        )
+        SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
+               COUNT(*) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes') AS possible_duplicates,
+               COALESCE(SUM(amount) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes'), 0)
+                   AS duplicate_amount
+        FROM ranked WHERE paid_at >= :start GROUP BY 1 ORDER BY 1
+    """
+
+
+def source_counts_sql(s: str, lo: str, hi: str) -> str:
+    """Объём транзакций и сессий по дням и число строк, нарушающих инвариант (С3).
+
+    Транзакции: сумма пустая или отрицательная (нулевая покупка допустима).
+    Сессии: конец раньше начала.
+    """
+    return f"""
+        SELECT 'transactions' AS source, (occurred_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS count,
+               COUNT(*) FILTER (WHERE amount IS NULL OR amount < 0) AS invalid
+        FROM {s}.transactions WHERE occurred_at >= :{lo} AND occurred_at < :{hi} GROUP BY 2
+        UNION ALL
+        SELECT 'service_usage', (started_at AT TIME ZONE 'UTC')::date, COUNT(*),
+               COUNT(*) FILTER (WHERE ended_at < started_at)
+        FROM {s}.service_usage WHERE started_at >= :{lo} AND started_at < :{hi} GROUP BY 2
+        ORDER BY 1, 2
+    """
+
+
+def payment_amounts_sql(s: str, lo: str, hi: str) -> str:
+    """Правдоподобие сумм успешных платежей относительно справочника цен (С4).
+
+    Цена ищется через EXISTS, а не через JOIN: пересекающиеся интервалы
+    справочника не размножают платежи. Граница интервала — конвенция курса:
+    paid_at >= valid_from и paid_at < valid_to + 1 день, даты справочника — UTC.
+    """
+    return f"""
+        WITH fees AS (
+            SELECT monthly_fee,
+                   (valid_from::timestamp AT TIME ZONE 'UTC') AS fee_from,
+                   ((valid_to + 1)::timestamp AT TIME ZONE 'UTC') AS fee_to
+            FROM {s}.tariffs
+        ), top AS (SELECT MAX(monthly_fee) AS max_fee FROM {s}.tariffs)
+        SELECT (p.paid_at AT TIME ZONE 'UTC')::date AS day,
+               COUNT(*) AS checked_payments,
+               COUNT(*) FILTER (WHERE NOT EXISTS (
+                   SELECT 1 FROM fees f WHERE f.monthly_fee = p.amount
+                     AND (f.fee_from IS NULL OR p.paid_at >= f.fee_from)
+                     AND (f.fee_to IS NULL OR p.paid_at < f.fee_to))) AS non_tariff_amounts,
+               COUNT(*) FILTER (WHERE p.amount > top.max_fee) AS above_max_fee,
+               COALESCE(SUM(p.amount) FILTER (WHERE p.amount > top.max_fee), 0) AS above_max_fee_amount,
+               MAX(p.amount) AS max_amount, MAX(top.max_fee) AS max_fee
+        FROM {s}.payments p CROSS JOIN top
+        WHERE p.status = 'success' AND p.paid_at >= :{lo} AND p.paid_at < :{hi}
+        GROUP BY 1 ORDER BY 1
+    """
+
+
+def ended_keys_sql(s: str, lo: str, hi: str) -> str:
+    """Контроль завершений: соединение с клиентами не размножает подписки (С4),
+    интервал подписки не перевёрнут (С3)."""
+    return f"""
+        SELECT (s.ended_at AT TIME ZONE 'UTC')::date AS day,
+               COUNT(*) AS joined_rows, COUNT(DISTINCT s.subscription_id) AS unique_subscriptions,
+               COUNT(*) FILTER (WHERE s.started_at IS NULL OR s.ended_at < s.started_at) AS reversed
+        FROM {s}.subscriptions s LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
+        WHERE s.ended_at >= :{lo} AND s.ended_at < :{hi}
+        GROUP BY 1 ORDER BY 1
+    """
+
+
+def tariff_overlaps_sql(s: str) -> str:
+    """Пересекающиеся интервалы цен одного тарифа: самосоединение с a < b (Л4)."""
+    return f"""
+        SELECT COUNT(*) AS overlapping_pairs
+        FROM {s}.tariffs a JOIN {s}.tariffs b
+          ON a.tariff_id = b.tariff_id AND a.ctid < b.ctid
+         AND a.valid_from <= COALESCE(b.valid_to, 'infinity'::date)
+         AND b.valid_from <= COALESCE(a.valid_to, 'infinity'::date)
+    """
+
+
 def collect_database(report_date: date, engine=None, schema: str = "prime") -> dict:
     """Агрегаты за 14 полных дней до report_date; последний день не включён."""
     if not FIRST_REPORT_DATE <= report_date <= LAST_REPORT_DATE:
@@ -78,34 +171,19 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
             LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
             WHERE p.paid_at >= :start AND p.paid_at < :end GROUP BY 1 ORDER BY 1
         """,
-        "possible_duplicates": f"""
-            WITH ranked AS (
-                SELECT paid_at, LAG(paid_at) OVER (
-                    PARTITION BY subscription_id, amount ORDER BY paid_at, payment_id
-                ) AS previous_at
-                FROM {s}.payments WHERE status = 'success'
-                  AND paid_at >= :lookback AND paid_at < :end
-            )
-            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
-                   COUNT(*) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes') AS possible_duplicates
-            FROM ranked WHERE paid_at >= :start GROUP BY 1 ORDER BY 1
-        """,
+        "possible_duplicates": possible_duplicates_sql(s),
         "ended_subscriptions": f"""
             SELECT (s.ended_at AT TIME ZONE 'UTC')::date AS day,
-                   COALESCE(c.acquisition_channel, 'без канала') AS channel,
+                   COALESCE(NULLIF(LOWER(BTRIM(c.acquisition_channel)), ''), 'без канала') AS channel,
                    COUNT(*) AS subscriptions
             FROM {s}.subscriptions s LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
             WHERE s.ended_at >= :start AND s.ended_at < :end
             GROUP BY 1, 2 ORDER BY 1, 2
         """,
-        "source_counts": f"""
-            SELECT 'transactions' AS source, (occurred_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS count
-            FROM {s}.transactions WHERE occurred_at >= :start AND occurred_at < :end GROUP BY 2
-            UNION ALL
-            SELECT 'service_usage', (started_at AT TIME ZONE 'UTC')::date, COUNT(*)
-            FROM {s}.service_usage WHERE started_at >= :start AND started_at < :end GROUP BY 2
-            ORDER BY 1, 2
-        """,
+        "source_counts": source_counts_sql(s, "start", "end"),
+        "payment_amounts": payment_amounts_sql(s, "start", "end"),
+        "ended_keys": ended_keys_sql(s, "start", "end"),
+        "tariff_overlaps": tariff_overlaps_sql(s),
         # База для порогов аналитики: те же агрегаты за 28 дней до окна отчёта.
         # Окно [baseline_start, start) целиком раньше D, данных из будущего нет.
         "baseline_payments_daily": f"""
@@ -125,12 +203,17 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
         """,
         "baseline_ended_subscriptions": f"""
             SELECT (s.ended_at AT TIME ZONE 'UTC')::date AS day,
-                   COALESCE(c.acquisition_channel, 'без канала') AS channel,
+                   COALESCE(NULLIF(LOWER(BTRIM(c.acquisition_channel)), ''), 'без канала') AS channel,
                    COUNT(*) AS subscriptions
             FROM {s}.subscriptions s LEFT JOIN {s}.clients c ON c.client_id = s.owner_client_id
             WHERE s.ended_at >= :baseline_start AND s.ended_at < :start
             GROUP BY 1, 2 ORDER BY 1, 2
         """,
+        # Нормальный уровень «вечных» дефектов (суммы не по прейскуранту,
+        # перевёрнутые интервалы) и объём других источников — тоже по базе.
+        "baseline_source_counts": source_counts_sql(s, "baseline_start", "start"),
+        "baseline_payment_amounts": payment_amounts_sql(s, "baseline_start", "start"),
+        "baseline_ended_keys": ended_keys_sql(s, "baseline_start", "start"),
     }
     baseline_day = max(HISTORY_START, start_day - timedelta(days=BASELINE_DAYS))
     baseline_start = datetime.combine(baseline_day, time.min, tzinfo=timezone.utc)
@@ -155,7 +238,7 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
                       "version": 1,
                       "payment_status": "Текущий статус считаем статусом на дату платежа; история изменений не подтверждена.",
                       "refunds": "Успешные платежи и refunded считаем отдельно; net-выручка не восстановлена.",
-                      "duplicates": "Возможные повторы не исключаем автоматически.",
+                      "duplicates": "Возможные повторы не исключаем автоматически; массовые делают день недостоверным.",
                       "subscription_end": "ended_at считаем временем завершения; время заявки и причины неизвестно.",
                       "acquisition_channel": "Текущий канал принимаем неизменным во времени; это допущение не подтверждено.",
                       "external_history": "Историческая доступность версий погоды и календаря не подтверждена; только исследовательский контекст.",

@@ -55,7 +55,21 @@ class Day:
     missing_subscription: int | None = None
     missing_owner: int | None = None
     possible_duplicates: int | None = None
+    duplicate_amount: Decimal | None = None
     sources: dict[str, int] = field(default_factory=dict)
+    # Число строк источника, нарушающих инвариант (сумма < 0, сессия наоборот).
+    source_invalid: dict[str, int] = field(default_factory=dict)
+    # Правдоподобие сумм успешных платежей относительно справочника цен.
+    amounts_checked: int | None = None
+    non_tariff_amounts: int | None = None
+    above_max_fee: int | None = None
+    above_max_fee_amount: Decimal | None = None
+    max_amount: Decimal | None = None
+    max_fee: Decimal | None = None
+    # Контроль завершений подписок.
+    ended_joined: int | None = None
+    ended_unique: int | None = None
+    ended_reversed: int | None = None
 
     @property
     def payment_count(self) -> int:
@@ -82,6 +96,7 @@ class Window:
     days: dict[date, Day]
     weekly_paying: dict[str, int | None]
     has_baseline: bool
+    tariff_overlaps: int | None = None
 
     @property
     def current_week(self) -> list[date]:
@@ -150,10 +165,31 @@ def build_window(snapshot: dict) -> Window:
         day = days.get(as_date(row["day"]))
         if day is not None:
             day.possible_duplicates = as_int(row["possible_duplicates"])
-    for row in snapshot.get("source_counts") or []:
+            if "duplicate_amount" in row:
+                day.duplicate_amount = as_decimal(row["duplicate_amount"])
+    for row in (snapshot.get("source_counts") or []) + (snapshot.get("baseline_source_counts") or []):
         day = days.get(as_date(row["day"]))
         if day is not None:
             day.sources[str(row["source"])] = as_int(row["count"])
+            if "invalid" in row:
+                day.source_invalid[str(row["source"])] = as_int(row["invalid"])
+    for row in (snapshot.get("payment_amounts") or []) + (snapshot.get("baseline_payment_amounts") or []):
+        day = days.get(as_date(row["day"]))
+        if day is not None:
+            day.amounts_checked = as_int(row["checked_payments"])
+            day.non_tariff_amounts = as_int(row["non_tariff_amounts"])
+            day.above_max_fee = as_int(row["above_max_fee"])
+            day.above_max_fee_amount = as_decimal(row.get("above_max_fee_amount"))
+            day.max_amount = None if row.get("max_amount") is None else as_decimal(row["max_amount"])
+            day.max_fee = None if row.get("max_fee") is None else as_decimal(row["max_fee"])
+    for row in (snapshot.get("ended_keys") or []) + (snapshot.get("baseline_ended_keys") or []):
+        day = days.get(as_date(row["day"]))
+        if day is not None:
+            day.ended_joined = as_int(row["joined_rows"])
+            day.ended_unique = as_int(row["unique_subscriptions"])
+            day.ended_reversed = as_int(row["reversed"])
+    overlaps = snapshot.get("tariff_overlaps")
+    tariff_overlaps = as_int(overlaps[0]["overlapping_pairs"]) if overlaps else None
 
     weekly = {"previous": None, "current": None}
     for row in snapshot.get("paying_subscriptions_weekly") or []:
@@ -162,4 +198,4 @@ def build_window(snapshot: dict) -> Window:
 
     return Window(report_date=report_date, target_day=window_days[-1], window_days=window_days,
                   baseline_days=baseline_days, days=days, weekly_paying=weekly,
-                  has_baseline="baseline_days" in snapshot)
+                  has_baseline="baseline_days" in snapshot, tariff_overlaps=tariff_overlaps)
