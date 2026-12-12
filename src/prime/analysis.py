@@ -178,24 +178,29 @@ def _cell(value) -> str | None:
 
 def save_analysis(conn: sqlite3.Connection, result: dict, evaluations: list) -> None:
     """Атомарно заменить все результаты за дату отчёта."""
-    report = result["report_date"]
     with conn:
-        for statement in SCHEMA:
-            conn.execute(statement)
-        for table in ("analysis_results", "analysis_metrics", "analysis_checks", "analysis_anomalies"):
-            conn.execute(f"DELETE FROM {table} WHERE report_date = ?", (report,))
-        conn.execute("INSERT INTO analysis_results VALUES (?, ?, ?, ?)",
-                     (report, datetime.now(timezone.utc).isoformat(timespec="seconds"), result["data_status"],
-                      json.dumps(result, ensure_ascii=False)))
-        conn.executemany("INSERT INTO analysis_metrics VALUES (?, ?, ?, ?, ?, ?)", [
-            (report, period, name, _cell(m["value"]), _cell(m["observed"]), m["status"])
-            for period, values in result["metrics"].items() for name, m in values.items()])
-        conn.executemany("INSERT INTO analysis_checks VALUES (?, ?, ?, ?)",
-                         [(report, c["check_id"], c["status"], c["message"]) for c in result["checks"]])
-        conn.executemany("INSERT INTO analysis_anomalies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-            (report, a["key"], a["kind"], a["rule"], int(a["triggered"]), int(a["evaluable"]), int(a["notify"]),
-             a["incident_id"], a["severity"], a["message"]) for a in result["anomalies"]])
-        incidents.store(conn, date.fromisoformat(report), evaluations)
+        write_analysis(conn, result, evaluations)
+
+
+def write_analysis(conn: sqlite3.Connection, result: dict, evaluations: list) -> None:
+    """Заменить результаты в транзакции вызывающего кода."""
+    report = result["report_date"]
+    for statement in SCHEMA:
+        conn.execute(statement)
+    for table in ("analysis_results", "analysis_metrics", "analysis_checks", "analysis_anomalies"):
+        conn.execute(f"DELETE FROM {table} WHERE report_date = ?", (report,))
+    conn.execute("INSERT INTO analysis_results VALUES (?, ?, ?, ?)",
+                 (report, datetime.now(timezone.utc).isoformat(timespec="seconds"), result["data_status"],
+                  json.dumps(result, ensure_ascii=False)))
+    conn.executemany("INSERT INTO analysis_metrics VALUES (?, ?, ?, ?, ?, ?)", [
+        (report, period, name, _cell(m["value"]), _cell(m["observed"]), m["status"])
+        for period, values in result["metrics"].items() for name, m in values.items()])
+    conn.executemany("INSERT INTO analysis_checks VALUES (?, ?, ?, ?)",
+                     [(report, c["check_id"], c["status"], c["message"]) for c in result["checks"]])
+    conn.executemany("INSERT INTO analysis_anomalies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        (report, a["key"], a["kind"], a["rule"], int(a["triggered"]), int(a["evaluable"]), int(a["notify"]),
+         a["incident_id"], a["severity"], a["message"]) for a in result["anomalies"]])
+    incidents.store(conn, date.fromisoformat(report), evaluations)
 
 
 def read_analysis(path, report_date: date) -> dict | None:
