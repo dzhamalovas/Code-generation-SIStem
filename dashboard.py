@@ -19,7 +19,7 @@ METRIC_STATUSES = {
     "ok": "Достоверно", "warning": "С предупреждением",
     "unreliable": "Недостоверно", "undefined": "Нет значения",
 }
-CHECK_STATUSES = {"pass": "Пройдена", "warn": "Предупреждение", "fail": "Ошибка"}
+CHECK_STATUSES = {"pass": "Пройдена", "warn": "Предупреждение", "fail": "Ошибка", "skipped": "Не выполнена"}
 ANOMALY_KINDS = {"business": "Бизнес-аномалия", "data_quality": "Качество данных"}
 
 

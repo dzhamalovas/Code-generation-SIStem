@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from decimal import Decimal
 from statistics import median
 
 from prime.daydata import KNOWN_STATUSES, Day, Window
@@ -66,6 +67,37 @@ def _tail_share(day: Day, tail_hours: int) -> float | None:
     return sum(v for h, v in day.hourly.items() if h >= 24 - tail_hours) / total
 
 
+def _hour_gap(day: Day, ref_days: list[Day], cfg: AnalyticsConfig) -> list[int] | None:
+    """Самая длинная серия часов с объёмом ниже доли обычного для этого часа.
+
+    Ловит дыру внутри суток (выгрузка прервалась и продолжилась), которую не
+    видят ни общий объём (потеряно меньше 30 %), ни доля последних часов.
+    """
+    if not day.hourly or not ref_days or not any(d.hourly for d in ref_days):
+        return None
+    longest: list[int] = []
+    current: list[int] = []
+    for hour in range(24):
+        expected = median(d.hourly.get(hour, 0) for d in ref_days if d.hourly)
+        low = expected >= cfg.hour_gap_min_expected and day.hourly.get(hour, 0) < cfg.hour_gap_min_ratio * expected
+        current = current + [hour] if low else []
+        if len(current) > len(longest):
+            longest = current
+    return longest if len(longest) >= cfg.hour_gap_min_hours else None
+
+
+def _reference(window: Window, current: date, getter, days: int = 28) -> list[float]:
+    """Значения показателя за дни до current (база + окно), где он известен."""
+    out = []
+    for k in range(1, days + 1):
+        d = current - timedelta(days=k)
+        if d in window.days:
+            value = getter(window.days[d])
+            if value is not None:
+                out.append(value)
+    return out
+
+
 def assess_completeness(window: Window, cfg: AnalyticsConfig) -> dict[date, DayAssessment]:
     """Полнота каждого дня относительно ранее проверенных полных дней.
 
@@ -107,6 +139,11 @@ def assess_completeness(window: Window, cfg: AnalyticsConfig) -> dict[date, DayA
         problems = []
         if assessment.count_ratio is not None and assessment.count_ratio < cfg.completeness_min_ratio:
             problems.append(f"платежей {assessment.count_ratio:.0%} от обычного")
+        if assessment.count_ratio is not None and assessment.count_ratio > cfg.completeness_max_ratio:
+            problems.append(f"платежей {assessment.count_ratio:.0%} от обычного — возможна повторная загрузка")
+        gap = _hour_gap(day, ref_days, cfg)
+        if gap:
+            problems.append(f"провал платежей в {gap[0]:02d}:00–{gap[-1] + 1:02d}:00 UTC")
         if assessment.tail_ratio is not None and assessment.tail_ratio < cfg.completeness_min_tail_ratio:
             problems.append(f"последние {cfg.completeness_tail_hours} ч суток: "
                             f"{assessment.tail_ratio:.0%} обычной доли")
@@ -160,7 +197,7 @@ def check_completeness(window: Window, assessments: dict[date, DayAssessment], c
                for d in window.window_days if assessments[d].present}
     if incomplete:
         status = FAIL
-        message = "Неполная выгрузка: " + "; ".join(
+        message = "Неполная или аномальная выгрузка: " + "; ".join(
             f"{d.isoformat()} ({', '.join(assessments[d].reasons)})" for d in incomplete)
     elif unknown:
         status = WARN
@@ -172,8 +209,9 @@ def check_completeness(window: Window, assessments: dict[date, DayAssessment], c
                    f"{cfg.completeness_min_tail_ratio:.0%} обычной")
     return CheckResult(
         "day_completeness", "Полнота загрузки дня", status, message,
-        "Неполный день недостоверен: значения не публикуются, падение не считается бизнес-событием, "
-        "отправляется предупреждение о неполных данных.",
+        "Неполный день (или день с объёмом выше 150 % обычного — признак двойной загрузки) недостоверен: "
+        "значения не публикуются, падение или рост не считаются бизнес-событием, отправляется "
+        "предупреждение о данных.",
         days=incomplete + unknown, affects=list(PAYMENT_METRICS) + ["ended_subscriptions"] if incomplete else [],
         details=details)
 
@@ -290,7 +328,8 @@ def check_statuses(window: Window) -> CheckResult:
 
 
 def check_duplicates(window: Window, cfg: AnalyticsConfig) -> CheckResult:
-    flagged, details = [], {}
+    """Повторные списания (С3): единичные — warn, массовые — fail."""
+    warn_days, fail_days, details = [], [], {}
     checked = False
     for d in window.window_days:
         day = window.days[d]
@@ -299,19 +338,227 @@ def check_duplicates(window: Window, cfg: AnalyticsConfig) -> CheckResult:
             continue
         checked = True
         share = day.possible_duplicates / success if success else None
-        details[d.isoformat()] = {"possible_duplicates": day.possible_duplicates, "share": _round(share)}
-        if share is not None and share > cfg.duplicates_warn_share:
-            flagged.append(d)
-    status = WARN if flagged else (PASS if checked else SKIPPED)
+        details[d.isoformat()] = {"possible_duplicates": day.possible_duplicates, "share": _round(share),
+                                  "amount": None if day.duplicate_amount is None else str(day.duplicate_amount)}
+        if share is not None and share > cfg.duplicates_fail_share:
+            fail_days.append(d)
+        elif share is not None and share > cfg.duplicates_warn_share:
+            warn_days.append(d)
     total = sum(v["possible_duplicates"] for v in details.values())
-    message = (f"Доля возможных повторных списаний выше {cfg.duplicates_warn_share:.1%}: {_fmt_days(flagged)}"
-               if flagged else f"Возможных повторов за 14 дней: {total}; доля в пределах нормы"
-               if checked else "В срезе нет possible_duplicates")
+
+    def describe(days):
+        parts = []
+        for d in days:
+            v = details[d.isoformat()]
+            money = f", {v['amount']} ₽" if v["amount"] is not None else ""
+            parts.append(f"{d.isoformat()} ({v['possible_duplicates']} шт., {v['share']:.1%}{money})")
+        return ", ".join(parts)
+
+    if fail_days:
+        status = FAIL
+        message = (f"Массовые повторные списания (доля выше {cfg.duplicates_fail_share:.0%}): "
+                   f"{describe(fail_days)}")
+        if warn_days:
+            message += f"; выше {cfg.duplicates_warn_share:.1%}: {describe(warn_days)}"
+    elif warn_days:
+        status = WARN
+        message = f"Доля возможных повторных списаний выше {cfg.duplicates_warn_share:.1%}: {describe(warn_days)}"
+    else:
+        status = PASS if checked else SKIPPED
+        message = (f"Возможных повторов за 14 дней: {total}; доля в пределах нормы" if checked
+                   else "В срезе нет possible_duplicates")
     return CheckResult(
         "possible_duplicates", "Возможные повторные списания", status, message,
-        "Платежи не исключаются из выручки автоматически: метрики помечаются, отправляется "
-        "предупреждение с числом подозрительных операций для ручной проверки.",
-        days=flagged, affects=["revenue"] if flagged else [], details=details)
+        f"До {cfg.duplicates_fail_share:.0%} платежи не исключаются из выручки: метрики помечаются, "
+        "отправляется предупреждение с числом и суммой подозрительных списаний для ручной проверки. "
+        f"Выше {cfg.duplicates_fail_share:.0%} — массовая двойная загрузка: день недостоверен, "
+        "рост выручки не считается бизнес-событием.",
+        days=fail_days + warn_days,
+        affects=(list(PAYMENT_METRICS) if fail_days else ["revenue", "success_payments", "avg_success_payment",
+                                                           "payments_per_paying_subscription"] if warn_days else []),
+        details=details)
+
+
+def _excess(share: float, reference: list[float], margin: float) -> tuple[bool, float]:
+    """Доля выше обычной (медианы базы) больше чем на margin."""
+    usual = median(reference) if reference else 0.0
+    return share > usual + margin, usual
+
+
+def check_amount_plausibility(window: Window, cfg: AnalyticsConfig) -> CheckResult:
+    """Выбросы сумм и суммы не по справочнику цен (С3, С4).
+
+    `amounts_valid` ловит только суммы ≤ 0. Лишний ноль (2 750 вместо 275) или
+    одна ошибочная сумма в миллион проходят её и выглядят как рост выручки —
+    это ошибка данных, а не бизнес-событие.
+    """
+    fail_days, warn_days, details = [], [], {}
+    checked = False
+    for d in window.window_days:
+        day = window.days[d]
+        if not day.amounts_checked:
+            continue
+        checked = True
+        revenue = day.status("success").amount
+        above_amount = day.above_max_fee_amount or Decimal(0)
+        above_share = float(above_amount / revenue) if revenue else 0.0
+        ref_counts = _reference(window, d, lambda x: x.above_max_fee)
+        ref_shares = _reference(window, d, lambda x: (float((x.above_max_fee_amount or 0) / x.status("success").amount)
+                                                      if x.above_max_fee is not None and x.status("success").amount
+                                                      else None))
+        usual_count = median(ref_counts) if ref_counts else 0
+        too_many = day.above_max_fee > 2 * usual_count + cfg.amount_outlier_min_count
+        too_much, usual_share = _excess(above_share, ref_shares, cfg.amount_outlier_revenue_share)
+        non_tariff = day.non_tariff_amounts / day.amounts_checked
+        non_tariff_high, usual_non_tariff = _excess(
+            non_tariff, _reference(window, d, lambda x: x.non_tariff_amounts / x.amounts_checked
+                                   if x.amounts_checked else None), cfg.non_tariff_excess_share)
+        info = {"above_max_fee": day.above_max_fee, "above_max_fee_amount": str(above_amount),
+                "usual_above_max_fee": usual_count, "max_amount": None if day.max_amount is None else str(day.max_amount),
+                "max_fee": None if day.max_fee is None else str(day.max_fee),
+                "non_tariff_share": _round(non_tariff), "usual_non_tariff_share": _round(usual_non_tariff)}
+        if too_many or too_much:
+            fail_days.append(d)
+            details[d.isoformat()] = info
+        elif non_tariff_high:
+            warn_days.append(d)
+            details[d.isoformat()] = info
+    overlaps = window.tariff_overlaps
+    note = (f" Справочник цен: {overlaps} пересекающихся пар интервалов — на проверку не влияет "
+            "(цена ищется через EXISTS, строки не размножаются), но соединять платежи с ценой JOIN-ом нельзя."
+            if overlaps else "")
+    if fail_days:
+        status = FAIL
+        message = "Выбросы сумм: " + "; ".join(
+            f"{d.isoformat()} — {details[d.isoformat()]['above_max_fee']} платежей дороже самого дорогого тарифа "
+            f"({details[d.isoformat()]['max_fee']} ₽) на {details[d.isoformat()]['above_max_fee_amount']} ₽, "
+            f"максимум {details[d.isoformat()]['max_amount']} ₽" for d in fail_days)
+    elif warn_days:
+        status = WARN
+        message = "Суммы не по справочнику цен выше обычного: " + "; ".join(
+            f"{d.isoformat()} — {details[d.isoformat()]['non_tariff_share']:.1%} "
+            f"при обычных {details[d.isoformat()]['usual_non_tariff_share']:.1%}" for d in warn_days)
+    else:
+        status = PASS if checked else SKIPPED
+        message = ("Суммы успешных платежей не выше цен справочника; доля сумм не по прейскуранту обычная"
+                   if checked else "В срезе нет payment_amounts")
+    return CheckResult(
+        "amounts_plausible", "Выбросы сумм и соответствие справочнику цен", status, message + note,
+        "Платежи дороже самого дорогого тарифа (лишний ноль, ошибочный ввод) делают выручку дня "
+        "недостоверной: fail, предупреждение о данных вместо «роста выручки». Рост доли сумм не по "
+        "прейскуранту — warn: проверить справочник цен и списания.",
+        days=fail_days + warn_days,
+        affects=(["revenue", "avg_success_payment"] + (["factor_analysis"] if fail_days else [])
+                 if fail_days or warn_days else []),
+        details={"days": details, "tariff_overlaps": overlaps})
+
+
+def check_ended_integrity(window: Window, cfg: AnalyticsConfig) -> CheckResult:
+    """Завершения подписок: нет размножения при соединении с clients и перевёрнутых интервалов."""
+    fail_days, warn_days, details = [], [], {}
+    checked = False
+    for d in window.window_days:
+        day = window.days[d]
+        if day.ended_joined is None:
+            continue
+        checked = True
+        if day.ended_joined != day.ended_unique or day.ended_joined != day.ended_total:
+            fail_days.append(d)
+            details[d.isoformat()] = {"after_join": day.ended_joined, "unique": day.ended_unique,
+                                      "by_channel": day.ended_total}
+            continue
+        if day.ended_joined:
+            share = day.ended_reversed / day.ended_joined
+            high, usual = _excess(share, _reference(
+                window, d, lambda x: x.ended_reversed / x.ended_joined if x.ended_joined else None),
+                cfg.invariant_excess_share)
+            if high:
+                warn_days.append(d)
+                details[d.isoformat()] = {"reversed": day.ended_reversed, "share": _round(share),
+                                          "usual_share": _round(usual)}
+    if fail_days:
+        status = FAIL
+        message = "Завершения размножаются или не сходятся: " + "; ".join(
+            f"{d.isoformat()} (после соединения {details[d.isoformat()]['after_join']}, "
+            f"уникальных {details[d.isoformat()]['unique']})" for d in fail_days)
+    elif warn_days:
+        status = WARN
+        message = "Подписки, завершённые раньше начала, выше обычного: " + ", ".join(
+            f"{d.isoformat()} ({details[d.isoformat()]['reversed']} шт.)" for d in warn_days)
+    else:
+        status = PASS if checked else SKIPPED
+        message = ("Каждая завершённая подписка учтена один раз; доля перевёрнутых интервалов обычная"
+                   if checked else "В срезе нет ended_keys")
+    return CheckResult(
+        "ended_integrity", "Ключи и интервалы завершённых подписок", status, message,
+        "Дубль подписки или размножение при соединении с clients раздувают завершения (ложный "
+        "«массовый отток»): fail, день недостоверен. Рост перевёрнутых интервалов — warn.",
+        days=fail_days + warn_days,
+        affects=["ended_subscriptions", "ended_by_channel"] if fail_days or warn_days else [],
+        details=details)
+
+
+def check_channels(window: Window, cfg: AnalyticsConfig) -> CheckResult:
+    """Значения канала привлечения из справочника (пропуск — отдельная категория, С3)."""
+    known = set(cfg.known_channels)
+    unknown: dict[str, list[str]] = {}
+    for d in window.window_days:
+        for channel in window.days[d].ended_by_channel:
+            if channel not in known:
+                unknown.setdefault(channel, []).append(d.isoformat())
+    days = sorted({date.fromisoformat(x) for v in unknown.values() for x in v})
+    status = WARN if unknown else PASS
+    message = (f"Каналы не из справочника: {', '.join(sorted(unknown))}" if unknown
+               else "Все каналы завершений известны; пропуск канала — категория «без канала»")
+    return CheckResult(
+        "known_channels", "Справочник каналов привлечения", status, message,
+        "Канал нормализуется в SQL (регистр, пробелы, пустая строка → «без канала»). Новый канал — warn: "
+        "разбивка завершений по каналам помечается, итог не меняется.",
+        days=days, affects=["ended_by_channel"] if unknown else [], details=unknown)
+
+
+def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
+    """Полнота и инварианты транзакций и сессий (С3; 30.08 — нет транзакций и сессий)."""
+    problems: dict[str, list[str]] = {}
+    days_hit: set[date] = set()
+    checked = False
+    titles = {"transactions": "транзакций", "service_usage": "сессий"}
+    invariants = {"transactions": "покупок с суммой < 0", "service_usage": "сессий, кончившихся до начала"}
+    for d in window.window_days:
+        day = window.days[d]
+        for source in ("transactions", "service_usage"):
+            count = day.sources.get(source)
+            if not count:
+                continue  # отсутствие источника — check_expected_dates
+            checked = True
+            same_weekday = [window.days[r].sources[source] for r in (d - timedelta(weeks=k) for k in range(1, 5))
+                            if r in window.days and window.days[r].sources.get(source)]
+            if len(same_weekday) < cfg.completeness_min_history:
+                same_weekday = _reference(window, d, lambda x: x.sources.get(source) or None, days=14)
+            if len(same_weekday) >= cfg.completeness_min_history:
+                ratio_ = count / median(same_weekday)
+                if ratio_ < cfg.completeness_min_ratio or ratio_ > cfg.completeness_max_ratio:
+                    problems.setdefault(d.isoformat(), []).append(f"{titles[source]} {ratio_:.0%} от обычного")
+                    days_hit.add(d)
+            invalid = day.source_invalid.get(source)
+            if invalid is not None:
+                high, usual = _excess(invalid / count, _reference(
+                    window, d, lambda x: x.source_invalid[source] / x.sources[source]
+                    if x.sources.get(source) and source in x.source_invalid else None),
+                    cfg.invariant_excess_share)
+                if high:
+                    problems.setdefault(d.isoformat(), []).append(
+                        f"{invariants[source]}: {invalid / count:.1%} при обычных {usual:.1%}")
+                    days_hit.add(d)
+    status = WARN if problems else (PASS if checked else SKIPPED)
+    message = ("; ".join(f"{d}: {', '.join(v)}" for d, v in sorted(problems.items())) if problems
+               else "Объём транзакций и сессий обычный, доля нарушений инвариантов обычная" if checked
+               else "В срезе нет дневных счётчиков транзакций и сессий")
+    return CheckResult(
+        "other_sources", "Полнота и инварианты транзакций и сессий", status, message,
+        "Метрики подписки от этих таблиц не зависят: warn и предупреждение о данных — выгрузка "
+        "транзакций или сессий неполная либо в ней всплеск некорректных строк.",
+        days=sorted(days_hit), details=problems)
 
 
 def check_weekly_keys(window: Window) -> CheckResult:
@@ -360,6 +607,10 @@ def run_checks(snapshot: dict, window: Window, cfg: AnalyticsConfig):
         check_amounts(window),
         check_statuses(window),
         check_duplicates(window, cfg),
+        check_amount_plausibility(window, cfg),
+        check_ended_integrity(window, cfg),
+        check_channels(window, cfg),
+        check_other_sources(window, cfg),
         check_weekly_keys(window),
         check_external(snapshot),
     ]
