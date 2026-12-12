@@ -1,3 +1,4 @@
+from contextlib import closing
 import io
 import json
 import sqlite3
@@ -61,6 +62,21 @@ class DataTests(unittest.TestCase):
         self.assertIn('COUNT(DISTINCT subscription_id)', weekly_sql)
         self.assertEqual(engine.connection.options['isolation_level'], 'REPEATABLE READ')
 
+    def test_baseline_history_before_window(self):
+        engine = FakeEngine()
+        result = collect_database(date(2026, 8, 24), engine=engine)
+        self.assertEqual(len(result['baseline_days']), 28)
+        self.assertEqual(result['baseline_days'][0], date(2026, 7, 13))
+        self.assertEqual(result['baseline_days'][-1], date(2026, 8, 9))
+        _, params = engine.connection.calls[0]
+        self.assertEqual(params['baseline_start'], datetime(2026, 7, 13, tzinfo=timezone.utc))
+        baseline_sql = [sql for sql, _ in engine.connection.calls if ':baseline_start' in sql]
+        self.assertEqual(len(baseline_sql), 3)
+        self.assertTrue(all('< :start' in sql for sql in baseline_sql))
+        # В начале истории база укорачивается, а не выходит за 6 января 2025.
+        early = collect_database(date(2025, 1, 20), engine=FakeEngine())
+        self.assertEqual(early['baseline_days'], [])
+
     def test_outside_history_and_bad_schema(self):
         for report in (date(2025, 1, 19), date(2026, 9, 1)):
             with self.assertRaises(ValueError):
@@ -75,7 +91,7 @@ class DataTests(unittest.TestCase):
             save_snapshot(path, report, {'amount': Decimal('123.4500')})
             save_snapshot(path, report, {'amount': Decimal('4.20')})
             self.assertEqual(read_snapshot(path, report), {'amount': '4.20'})
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM snapshots').fetchone()[0], 1)
             with self.assertRaises(TypeError):
                 save_snapshot(path, report, {'bad': object()})
