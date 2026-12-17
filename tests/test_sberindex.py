@@ -21,6 +21,16 @@ def sample(value="2.5"):
 
 
 class SberIndexTests(unittest.TestCase):
+    def test_grocery_category_is_selected_independently(self):
+        with sqlite3.connect(':memory:') as conn:
+            store_vintage(conn, sample() + '2026-03-01;Продовольственные магазины;2.87801229\n'.encode(),
+                          datetime(2026, 12, 17, tzinfo=timezone.utc))
+            grocery = report_context(conn, date(2026, 3, 5), category='Продовольственные магазины')
+            self.assertEqual(grocery['week_end'], '2026-03-01')
+            self.assertEqual(grocery['change_yoy_percent'], '2.87801229')
+            self.assertEqual(grocery['status'], 'retrospective')
+            self.assertEqual(report_context(conn, date(2026, 3, 5))['change_yoy_percent'], '2.5')
+
     def test_refresh_failure_preserves_previous_vintage(self):
         for failure in (SberIndexError('HTTP 403'), None):
             with self.subTest(failure=failure), sqlite3.connect(':memory:') as conn:

@@ -10,6 +10,7 @@ from prime.config import get_engine
 from prime.calendar_api import fetch_calendar
 from prime.external import fetch_usd_rate
 from prime.storage import save_snapshot
+from prime.market_context import comparison_window, grocery_sql, query_params
 from prime.weather import fetch_weather
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,7 @@ def tariff_overlaps_sql(s: str) -> str:
     """
 
 
-def collect_database(report_date: date, engine=None, schema: str = "prime") -> dict:
+def collect_database(report_date: date, engine=None, schema: str = "prime", *, market_week_end: date | None = None) -> dict:
     """Агрегаты за 14 полных дней до report_date; последний день не включён."""
     if not FIRST_REPORT_DATE <= report_date <= LAST_REPORT_DATE:
         raise ValueError("Для двух недель отчёта не хватает доступной истории")
@@ -130,6 +131,8 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
     end = datetime.combine(report_date, time.min, tzinfo=timezone.utc)
     middle = end - timedelta(days=7)
     s = _schema(schema)
+    market_periods = comparison_window(report_date, market_week_end)
+    market_available = date.fromisoformat(market_periods["previous"][0]) >= HISTORY_START
     own_engine = engine is None
     engine = engine or get_engine()
     queries = {
@@ -219,6 +222,9 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
     baseline_start = datetime.combine(baseline_day, time.min, tzinfo=timezone.utc)
     params = {"start": start, "middle": middle, "end": end, "lookback": start - timedelta(minutes=20),
               "baseline_start": baseline_start}
+    if market_available:
+        queries["grocery_rows"] = grocery_sql(s)
+        params.update(query_params(market_periods))
     try:
         with engine.connect() as connection:
             # Один согласованный снимок на время чтения всех источников.
@@ -244,14 +250,17 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
                       "external_history": "Историческая доступность версий погоды и календаря не подтверждена; только исследовательский контекст.",
                   })
     counts = {name: len(result[name]) for name in queries}
+    result["grocery_context"] = {"status": "ok" if market_available else "insufficient_history",
+                                 "periods": market_periods, "rows": result.pop("grocery_rows", [])}
     logger.info("Загружены агрегаты за %s — %s; строки: %s", start_day,
                 report_date - timedelta(days=1), counts)
     return result
 
 
-def collect_snapshot(report_date: date, engine=None, schema="prime") -> dict:
+def collect_snapshot(report_date: date, engine=None, schema="prime", *, market_week_end: date | None = None) -> dict:
     """Получить срез из учебной базы и внешних источников."""
-    snapshot = collect_database(report_date, engine=engine, schema=schema)
+    options = {"market_week_end": market_week_end} if market_week_end is not None else {}
+    snapshot = collect_database(report_date, engine=engine, schema=schema, **options)
     start = report_date - timedelta(days=REPORT_WINDOW_DAYS)
     snapshot["external"] = fetch_usd_rate(report_date - timedelta(days=1))
     snapshot["weather"] = fetch_weather(start, report_date)

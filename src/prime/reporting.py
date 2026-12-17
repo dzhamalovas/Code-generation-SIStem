@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from prime.metrics import rub
+from prime.market_context import market_lines
 
 
 REPORT_METRICS = ("revenue", "success_payments", "avg_success_payment", "paying_subscriptions",
@@ -133,6 +134,10 @@ def format_report(result: dict) -> str:
         for alert in alerts:
             state = "новый" if alert["notify"] else "продолжается"
             lines.append(f"- {alert['title']} ({state}) — {alert['message']}")
+
+    context_lines = market_lines(result)
+    if context_lines:
+        lines.extend(["\nРынок и активность клиентов", *context_lines])
 
     sources = result["external_context"]
     cbr = sources["cbr"] or {}

@@ -105,7 +105,7 @@ def refresh_weekly(conn) -> dict:
     return {"refresh_status": "ok"}
 
 
-def report_context(conn, report_date: date) -> dict:
+def report_context(conn, report_date: date, category: str = CATEGORY) -> dict:
     """Предпочитать доступную к дате версию; иначе явно пометить позднюю."""
     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sber_vintages'").fetchone()
     if not exists:
@@ -121,7 +121,7 @@ def report_context(conn, report_date: date) -> dict:
     if not vintage:
         return {"status": "missing"}
     observed_day = datetime.fromisoformat(vintage[0]).date().isoformat()
-    rows = [row for row in json.loads(vintage[1]) if row["category"] == CATEGORY
+    rows = [row for row in json.loads(vintage[1]) if row["category"] == category
             and row["week_end"] < report_date.isoformat() and row["week_end"] < observed_day]
     if not rows:
         return {"status": "no_period"}

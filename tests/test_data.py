@@ -74,8 +74,21 @@ class DataTests(unittest.TestCase):
         self.assertEqual(len(baseline_sql), 6)
         self.assertTrue(all('< :start' in sql for sql in baseline_sql))
         # В начале истории база укорачивается, а не выходит за 6 января 2025.
-        early = collect_database(date(2025, 1, 20), engine=FakeEngine())
+        early_engine = FakeEngine()
+        early = collect_database(date(2025, 1, 20), engine=early_engine)
         self.assertEqual(early['baseline_days'], [])
+        self.assertEqual(early['grocery_context']['status'], 'insufficient_history')
+        self.assertFalse(any('market_start' in sql for sql, _ in early_engine.connection.calls))
+
+    def test_market_period_comes_from_source_and_uses_same_read_transaction(self):
+        engine = FakeEngine()
+        result = collect_database(date(2026, 3, 5), engine=engine, market_week_end=date(2026, 3, 1))
+        params = engine.connection.calls[-1][1]
+        self.assertEqual(params['market_start'], datetime(2026, 2, 23, tzinfo=timezone.utc))
+        self.assertEqual(params['market_end'], datetime(2026, 3, 2, tzinfo=timezone.utc))
+        self.assertEqual(params['market_previous_start'], datetime(2025, 2, 24, tzinfo=timezone.utc))
+        self.assertEqual(params['market_previous_end'], datetime(2025, 3, 3, tzinfo=timezone.utc))
+        self.assertEqual(result['grocery_context']['periods']['cohort_before'], '2025-02-24')
 
     def test_outside_history_and_bad_schema(self):
         for report in (date(2025, 1, 19), date(2026, 9, 1)):

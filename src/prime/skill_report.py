@@ -35,6 +35,11 @@ def resolve(result: dict, pointer: str):
             raise ValueError('Ссылаться на метрику можно только через её value')
         if result['metrics'][parts[2]][parts[3]]['status'] == 'unreliable':
             raise ValueError(f'Недостоверная метрика: {pointer}')
+    if pointer.startswith('/market_context/metrics/'):
+        parts = pointer.split('/')
+        if (len(parts) != 5 or parts[4] not in ('current', 'previous', 'yoy_percent', 'delta_pp')
+                or result['market_context']['status'] not in ('ok', 'warning')):
+            raise ValueError(f'Недостоверный показатель контекста: {pointer}')
     return value
 
 

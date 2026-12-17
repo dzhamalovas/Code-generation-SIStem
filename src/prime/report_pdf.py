@@ -17,6 +17,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from prime.report_pdf_charts import daily_chart, factor_chart
+from prime.market_context import market_lines
 from prime.reporting import (REPORT_METRICS, data_issues, external_sources, number, report_summary,
                              sber_percent, show_change, show_value)
 
@@ -215,6 +216,10 @@ def format_pdf(result: dict) -> bytes:
     if sber.get("refresh_status") == "unavailable":
         source_lines.append("Не удалось обновить СберИндекс. Использованы сохранённые данные, если они есть.")
     section("Внешние источники", source_lines)
+    context = market_lines(result)
+    if context:
+        story.append(PageBreak())
+        section("Рынок и активность клиентов", context)
 
     def footer(canvas, doc) -> None:
         canvas.setStrokeColor(RULE)

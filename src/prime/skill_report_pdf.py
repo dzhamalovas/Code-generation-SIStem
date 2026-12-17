@@ -1,4 +1,4 @@
-"""Редакционный PDF ПРАЙМ: зелёно-белый стиль и проверяемые выводы агента."""
+"""Редакционный PDF ПРАЙМ: стиль СберИндекса и проверяемые выводы агента."""
 
 from datetime import date, timedelta
 from html import escape
@@ -15,6 +15,7 @@ from prime.report_fonts import register_sber_fonts
 from prime.report_pdf_charts import daily_chart, factor_chart
 from prime.reporting import number, sber_percent
 from prime.skill_report import resolve, validate_insights
+from prime.market_context import TITLES, display, market_lines, market_rows
 
 
 GREEN = colors.HexColor('#78FF4F')
@@ -53,6 +54,13 @@ def evidence_label(result, pointer):
             return f'{labels[parts[-1]]}, день: {percent}%'
     if parts[1:3] == ['external_context', 'sberindex']:
         return f"СберИндекс, расходы на продовольствие: {sber_percent(str(value))}% год к году"
+    if parts[1:3] == ['market_context', 'metrics']:
+        title = TITLES[parts[3]]
+        label = {'current': 'текущая неделя', 'previous': 'неделя год назад',
+                 'yoy_percent': 'изменение год к году, %', 'delta_pp': 'изменение, п. п.'}[parts[4]]
+        return f"{title}, {label}: {display(value)}"
+    if parts[1:3] == ['market_context', 'source'] and parts[-1] == 'change_yoy_percent':
+        return f"СберИндекс, продовольственные магазины: {display(value, signed=True)} % год к году"
     return f"{pointer}: {str(value)[:240]}"
 
 
@@ -158,6 +166,27 @@ def format_skill_pdf(result: dict, insights: dict) -> bytes:
         story.append(factor_chart(factor, doc.width, height=145, theme=CHART_THEME, font_path=fonts.text_path))
     else:
         story.append(p('Факторный анализ недоступен: ' + factor.get('reason', 'не хватает достоверных показателей.')))
+
+    context = result.get('market_context')
+    if context:
+        story.extend([PageBreak(), p('Рынок и клиенты', 'title'),
+                      p('Как меняются продуктовые траты и использование наших сервисов', 'small'), Spacer(1, 18)])
+        lines = market_lines(result)
+        if context.get('metrics'):
+            story.extend([p(context['question'], 'h'), p(lines[0], 'small'), Spacer(1, 14)])
+            rows = [[p(label, 'cell') for label in ['Показатель', 'Год назад', 'Сейчас', 'Изменение']]]
+            rows.extend([[p(value, 'cell' if i == 0 else 'right') for i, value in enumerate(row)]
+                         for row in market_rows(context)])
+            table = Table(rows, colWidths=[doc.width - 270, 95, 95, 80], repeatRows=1)
+            table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), PALE), ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('LINEBELOW', (0, 0), (-1, -1), 0.4, LINE),
+                ('TOPPADDING', (0, 0), (-1, -1), 9), ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
+            ]))
+            story.extend([table, Spacer(1, 17)])
+            lines = lines[1 + len(context['metrics']):]
+        for line in lines:
+            story.extend([p(line), Spacer(1, 8)])
 
     story.extend([PageBreak(), p('Решения и основания', 'title'),
                   p('Что проверить дальше', 'h')])

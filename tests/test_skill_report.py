@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from matplotlib import get_data_path
 
-from analytics_fixtures import make_snapshot
+from analytics_fixtures import make_snapshot, make_grocery_snapshot
 from prime.analysis import analyze, save_analysis
 from prime.report_pdf import Paragraph, register_fonts, REGULAR_FONT, BOLD_FONT
 from prime.report_fonts import ReportFonts
@@ -32,6 +32,20 @@ class SkillReportTests(TestCase):
         register_fonts()
         fonts = ReportFonts(REGULAR_FONT, BOLD_FONT, Path(get_data_path()) / 'fonts/ttf/DejaVuSans.ttf')
         self.enterContext(patch('prime.skill_report_pdf.register_sber_fonts', return_value=fonts))
+
+    def test_grocery_context_table_source_warning_and_evidence_reach_pdf(self):
+        result, _ = analyze({**make_snapshot(date(2026, 3, 2)), **make_grocery_snapshot()})
+        insights = insights_for(result, '/market_context/metrics/spend/yoy_percent')
+        texts = []
+        def paragraph(value, *args, **kwargs):
+            texts.append(value)
+            return Paragraph(value, *args, **kwargs)
+        with patch('prime.skill_report_pdf.Paragraph', side_effect=paragraph):
+            pdf = format_skill_pdf(result, insights)
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        text = '\n'.join(texts)
+        for expected in ('Рынок и клиенты', 'Продовольственные', '-50,00', '+2,88', 'пересмотр', 'доля рынка'):
+            self.assertIn(expected.lower(), text.lower())
 
     def test_rejects_wrong_date_stale_analysis_and_invented_facts(self):
         cases = [('report_date', '2026-03-03'), ('data_sha256', 'old-version')]

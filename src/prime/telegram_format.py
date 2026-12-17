@@ -2,6 +2,7 @@
 
 from datetime import date
 from html import escape
+from prime.market_context import market_lines
 
 from prime.reporting import (MONEY_METRICS, REPORT_METRICS, alert_action, data_issues,
                              external_sources, number, report_summary, sber_percent, show_change)
@@ -115,6 +116,10 @@ def format_telegram_report(result: dict) -> str:
             lines.append("Не удалось обновить СберИндекс: используется сохранённая версия.")
         else:
             lines.append("Не удалось обновить СберИндекс; подходящих сохранённых данных нет.")
+    context = result.get("market_context")
+    if context and context.get("metrics"):
+        lines.extend(("", "<b>Рынок и активность клиентов</b>"))
+        lines.extend(escape(line) for line in market_lines(result, compact=True))
     return "\n".join(lines)
 
 

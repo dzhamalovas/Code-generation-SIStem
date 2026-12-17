@@ -14,7 +14,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from analytics_fixtures import make_snapshot
+from analytics_fixtures import make_snapshot, make_grocery_snapshot
 from prime.analysis import read_analysis
 from prime.cli import main, replay
 from prime.data import collect_database
@@ -109,6 +109,21 @@ class CommandTests(TestCase):
             self.assertIn("пересмотр", text)
         self.assertEqual(result["external_context"]["sberindex"]["refresh_status"], "unavailable")
         self.assertEqual(self.query("SELECT COUNT(*) FROM sber_vintages"), [(1,)])
+
+    def test_grocery_source_week_reaches_database_and_all_saved_outputs(self):
+        self.sber.return_value += '2026-03-01;Продовольственные магазины;2.87801229\n'.encode()
+        self.database.side_effect = lambda day, **kwargs: {**make_snapshot(day), **make_grocery_snapshot()}
+        day = date(2026, 3, 5)
+        code, output, error = self.command('report', '--date', str(day))
+        self.assertEqual((code, error), (0, ''))
+        self.database.assert_called_once_with(day, engine=None, schema='training', market_week_end=date(2026, 3, 1))
+        result = read_analysis(self.storage, day)
+        self.assertEqual(result['market_context']['source']['change_yoy_percent'], '2.87801229')
+        self.assertEqual(result['market_context']['periods']['current'], ['2026-02-23', '2026-03-02'])
+        self.assertEqual(read_snapshot(self.storage, day)['sber_grocery']['week_end'], '2026-03-01')
+        self.assertIn('Рынок и активность клиентов', output)
+        self.assertIn('-50,00 %', output)
+        self.assertIn('+2,88 %', output)
 
     def test_sber_failure_without_cache_does_not_stop_report(self):
         self.sber.side_effect = SberIndexError("HTTP 403")

@@ -32,6 +32,7 @@ from prime import incidents
 from prime.anomalies import evaluate
 from prime.daydata import build_window
 from prime.factors import weekly_factor_analysis
+from prime.market_context import analyze_market
 from prime.metrics import METRIC_TITLES, period_metrics, period_raw, rub
 from prime.quality import FAIL, WARN, run_checks
 from prime.storage import read_snapshot
@@ -138,6 +139,7 @@ def analyze(snapshot: dict, cfg: AnalyticsConfig | None = None, conn: sqlite3.Co
         "factor_analysis": factor,
         "anomalies": anomalies,
         "alerts_to_send": [a for a in anomalies if a["notify"]],
+        "market_context": analyze_market(snapshot),
         "external_context": {
             "cbr": snapshot.get("external"),
             "weather_status": (snapshot.get("weather") or {}).get("status"),

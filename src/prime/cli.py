@@ -16,6 +16,7 @@ from prime.config import DatabaseConfigError
 from prime.data import FIRST_REPORT_DATE, LAST_REPORT_DATE, collect_snapshot
 from prime.report_pdf import format_pdf
 from prime.reporting import format_report, write_report
+from prime.market_context import GROCERY_CATEGORY
 from prime.sberindex import SberIndexError, download_weekly, refresh_weekly, report_context, store_vintage
 from prime.storage import read_snapshot_from, write_snapshot
 from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report, deliver_report_pdf
@@ -42,7 +43,11 @@ def report_date(value: str) -> date:
 def process_date(conn: sqlite3.Connection, day: date, schema: str, sber_refresh: dict | None = None) -> dict:
     """Загрузить срез и записать аналитику внутри уже начатой транзакции."""
     logger.info("Начата обработка отчёта за %s", day)
-    snapshot = collect_snapshot(day, schema=schema)
+    grocery = report_context(conn, day, category=GROCERY_CATEGORY)
+    options = ({"market_week_end": date.fromisoformat(grocery["week_end"])}
+               if grocery.get("status") in ("ok", "retrospective") else {})
+    snapshot = collect_snapshot(day, schema=schema, **options)
+    snapshot["sber_grocery"] = {**grocery, **(sber_refresh or {})}
     snapshot["sberindex"] = report_context(conn, day)
     snapshot["sberindex"].update(sber_refresh or {})
     write_snapshot(conn, day, snapshot)
