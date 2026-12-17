@@ -3,7 +3,8 @@
 from datetime import date
 from html import escape
 
-from prime.reporting import MONEY_METRICS, REPORT_METRICS, number, sber_percent, show_change
+from prime.reporting import (MONEY_METRICS, REPORT_METRICS, alert_action, data_issues,
+                             external_sources, number, report_summary, sber_percent, show_change)
 
 
 MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня",
@@ -64,8 +65,13 @@ def format_telegram_report(result: dict) -> str:
     previous_day = result["daily_series"][-2]
     previous_week = {name: metrics["previous_week"][name]["value"] for name in REPORT_METRICS}
 
+    summary, action = report_summary(result)
     lines = [
         f"<b>ПРАЙМ · отчёт за {short_date(report_day)} {report_day.year}</b>",
+        "",
+        f"<b>Итог · {escape(summary)}</b>",
+        escape(action),
+        "",
         "В скобках — изменение к предыдущему дню или неделе.",
         "",
         f"<b>День · {short_date(last_day)} UTC</b>",
@@ -82,18 +88,11 @@ def format_telegram_report(result: dict) -> str:
             value = with_units("revenue", number("revenue", item["value"], change=True))
             lines.append(f"• {escape(item['title'])} — {value}")
 
-    checks = [escape(check["title"]) for check in result["checks"]
-              if check["check_id"] != "external_sources" and check["status"] in ("warn", "fail")]
+    checks = [escape(check["title"]) for check in data_issues(result)]
     if checks:
         lines.extend(("", "⚠️ Качество данных — " + ", ".join(checks) + "."))
 
-    sources = result["external_context"]
-    cbr = sources["cbr"] or {}
-    unavailable = [label for label, status in (
-        ("курс ЦБ", cbr.get("status")),
-        ("Open-Meteo", sources["weather_status"]),
-        ("производственный календарь", sources["calendar_status"]),
-    ) if status != "ok"]
+    cbr, unavailable = external_sources(result)
     if cbr.get("status") == "ok":
         rate = escape(str(cbr["rub_per_usd"]).replace(".", ","))
         rate_date = cbr.get("rate_date")
@@ -101,7 +100,7 @@ def format_telegram_report(result: dict) -> str:
         lines.extend(("", f"Курс ЦБ — {rate} ₽ за доллар{suffix}."))
     if unavailable:
         lines.extend(("", "⚠️ Недоступно — " + ", ".join(unavailable) + "."))
-    sber = sources.get("sberindex") or {"status": "missing"}
+    sber = result["external_context"].get("sberindex") or {"status": "missing"}
     if sber["status"] in ("ok", "retrospective"):
         lines.extend(("", f"СберИндекс: продовольствие за неделю до {escape(sber['week_end'])} — "
                       f"{escape(sber_percent(sber['change_yoy_percent']))}% к сопоставимой неделе прошлого года. "
@@ -127,20 +126,14 @@ def format_telegram_alert(result: dict, alert: dict) -> str:
         if channels:
             channel = channels[0]
             lines.append(f"Канал <code>{escape(channel['channel'])}</code> — {channel['share_of_excess']:.0%} прироста.")
-            action = "Проверьте расторжения и массовые отключения по этому каналу."
-        else:
-            action = "Проверьте причины расторжений и массовых отключений."
     else:
         message = alert["message"]
         if alert["kind"] == "business":
             prefix = result["target_day"] + ": "
             message = f"{target} UTC — {message.removeprefix(prefix)}"
         lines.append(escape(message))
-        # Первое действие обычно указывает нужную проверку, подробности остаются в полном отчёте.
-        action = alert["what_to_check"].split("; ", 1)[0].split(". ", 1)[0].strip()
-        if action:
-            action = action[0].upper() + action[1:].rstrip(".") + "."
 
+    action = alert_action(alert)
     if action:
         lines.extend(("", escape(action)))
     return "\n".join(lines)

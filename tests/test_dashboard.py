@@ -59,6 +59,28 @@ class DashboardTests(TestCase):
         self.assertEqual([point["day"] for point in weekly], [day.isoformat() for day in dates[:3]])
         self.assertEqual([point["segment"] for point in weekly], [1, 1, 2])
 
+    def test_issues_filter_excludes_skipped_checks(self):
+        with closing(sqlite3.connect(self.storage)) as conn:
+            result, evaluations = analyze(make_snapshot(date(2026, 8, 31)), conn=conn)
+            result["checks"].append({
+                "check_id": "skipped_example", "title": "Проверка пропущена",
+                "status": "skipped", "message": "", "action": "",
+            })
+            save_analysis(conn, result, evaluations)
+
+        app = AppTest.from_file(APP, default_timeout=15).run()
+        self.assertFalse(app.exception)
+        skipped = next(metric for metric in app.metric if metric.label == "Не выполнено")
+        self.assertGreaterEqual(int(skipped.value), 1)
+        checks = next(frame.value for frame in app.dataframe if "Проверка" in frame.value)
+        self.assertIn("Не выполнена", set(checks["Статус"]))
+
+        app.checkbox(key="issues_only").check().run()
+        self.assertFalse(app.exception)
+        checks = next(frame.value for frame in app.dataframe if "Проверка" in frame.value)
+        self.assertIn("Ошибка", set(checks["Статус"]))
+        self.assertLessEqual(set(checks["Статус"]), {"Предупреждение", "Ошибка"})
+
     def test_all_sections_and_filters_work_using_only_saved_results(self):
         normal, anomaly, incomplete = date(2026, 6, 10), date(2026, 8, 23), date(2026, 8, 31)
         self.save_reports(normal, anomaly, incomplete)

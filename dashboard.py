@@ -130,8 +130,9 @@ def show_metrics(reports: dict[date, dict], result: dict) -> None:
 def show_quality(result: dict) -> None:
     st.subheader("Проверки выбранного отчёта")
     checks = result["checks"]
-    columns = st.columns(3)
-    summary = (("pass", "Пройдено"), ("warn", "Предупреждения"), ("fail", "Ошибки"))
+    summary = (("pass", "Пройдено"), ("warn", "Предупреждения"), ("fail", "Ошибки"),
+               ("skipped", "Не выполнено"))
+    columns = st.columns(len(summary))
     for column, (status, title) in zip(columns, summary):
         column.metric(title, sum(check["status"] == status for check in checks))
 
@@ -139,7 +140,7 @@ def show_quality(result: dict) -> None:
     rows = [
         {"Проверка": check["title"], "Статус": CHECK_STATUSES[check["status"]],
          "Результат": check["message"], "Действие": check["action"]}
-        for check in checks if not show or check["status"] != "pass"
+        for check in checks if not show or check["status"] in ("warn", "fail")
     ]
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
