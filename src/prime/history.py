@@ -22,7 +22,8 @@ from sqlalchemy import text
 
 from prime.config import get_engine
 from prime.data import (BASELINE_DAYS, HISTORY_END, HISTORY_START, _schema, ended_keys_sql,
-                        payment_amounts_sql, possible_duplicates_sql, source_counts_sql,
+                        payment_amounts_sql, payment_key_conflicts_sql, payments_daily_sql,
+                        possible_duplicates_sql, source_counts_sql,
                         tariff_overlaps_sql)
 from prime.storage import _json_default
 
@@ -31,14 +32,8 @@ logger = logging.getLogger(__name__)
 
 def _queries(s: str) -> dict[str, str]:
     return {
-        "payments_daily": f"""
-            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day, status,
-                   COUNT(*) AS payment_count, COUNT(DISTINCT payment_id) AS unique_ids,
-                   COALESCE(SUM(amount), 0) AS amount,
-                   COUNT(*) FILTER (WHERE amount IS NULL OR amount <= 0) AS invalid_amounts
-            FROM {s}.payments WHERE paid_at >= :start AND paid_at < :end
-            GROUP BY 1, 2 ORDER BY 1, 2
-        """,
+        "payments_daily": payments_daily_sql(s, "start", "end"),
+        "payment_key_conflicts": payment_key_conflicts_sql(s, "start", "end"),
         "payments_hourly": f"""
             SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
                    EXTRACT(HOUR FROM paid_at AT TIME ZONE 'UTC')::int AS hour,
@@ -156,7 +151,7 @@ def snapshot_from_history(history: dict, report_date: date) -> dict:
     for period, end in (("previous", start_day + timedelta(days=6)), ("current", report_date - timedelta(days=1))):
         if end.isoformat() in weekly:
             periods.append({"period": period, "paying_subscriptions": weekly[end.isoformat()]})
-    return {
+    snapshot = {
         "report_date": report_date.isoformat(), "start_date": start_day.isoformat(),
         "end_date": report_date.isoformat(), "timezone": "UTC",
         "days": sorted(win), "baseline_days": sorted(base),
@@ -178,3 +173,10 @@ def snapshot_from_history(history: dict, report_date: date) -> dict:
         "calendar": {"status": "not_requested"},
         "assumptions": {"version": 1, "note": "срез нарезан из истории для калибровки"},
     }
+    if "payment_key_conflicts" in history:
+        # Пара с будущим днём ещё не является известным конфликтом. Исключаем
+        # также пары с датой за пределами тех же 14 + 28 дней обычного загрузчика.
+        loaded = win | base
+        snapshot["payment_key_conflicts"] = [dict(r) for r in history["payment_key_conflicts"]
+                                              if r["day"] in loaded and r["other_day"] in loaded]
+    return snapshot

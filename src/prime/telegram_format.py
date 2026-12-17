@@ -120,6 +120,8 @@ def format_telegram_report(result: dict) -> str:
     if context and context.get("metrics"):
         lines.extend(("", "<b>Рынок и активность клиентов</b>"))
         lines.extend(escape(line) for line in market_lines(result, compact=True))
+    elif context and context.get("periods"):
+        lines.extend(("", "Продуктовое сравнение недоступно: " + escape(context['reason'].split('. ', 1)[0])))
     return "\n".join(lines)
 
 

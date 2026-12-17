@@ -1,8 +1,11 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from unittest.mock import patch
 
-from prime.calibrate import verify
-from prime.history import collect_history, snapshot_from_history
+from prime.calibrate import get_history, verify
+from prime.history import collect_history, save_history, snapshot_from_history
 from test_data import FakeEngine
 
 
@@ -52,6 +55,34 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(params["end"], datetime(2026, 8, 31, tzinfo=timezone.utc))
         self.assertEqual(params["first_end"], date(2025, 1, 12))
         self.assertEqual(result["last_day"], "2026-08-30")
+
+    def test_duplicate_pairs_use_only_dates_visible_in_the_same_loaded_period(self):
+        history = fake_history(date(2026, 6, 1), date(2026, 8, 30))
+        history['payment_key_conflicts'] = [
+            {'day': '2026-08-23', 'other_day': '2026-08-24', 'conflicting_pairs': 1},
+            {'day': '2026-08-24', 'other_day': '2026-08-23', 'conflicting_pairs': 1},
+            {'day': '2026-08-23', 'other_day': '2026-06-01', 'conflicting_pairs': 1},
+            {'day': '2026-08-22', 'other_day': '2026-08-22', 'conflicting_pairs': 1}]
+        early = snapshot_from_history(history, date(2026, 8, 24))
+        later = snapshot_from_history(history, date(2026, 8, 25))
+        self.assertEqual(early['payment_key_conflicts'], history['payment_key_conflicts'][-1:])
+        self.assertEqual(later['payment_key_conflicts'],
+                         history['payment_key_conflicts'][:2] + history['payment_key_conflicts'][-1:])
+        later['payment_key_conflicts'][0]['conflicting_pairs'] = 99
+        self.assertEqual(history['payment_key_conflicts'][0]['conflicting_pairs'], 1)
+
+    def test_old_history_cache_is_refreshed_to_enable_cross_day_duplicate_check(self):
+        old = fake_history(date(2026, 6, 1), date(2026, 8, 30))
+        fresh = {**old, 'payment_key_conflicts': []}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.json'
+            save_history(path, old)
+            with patch('prime.history.collect_history', return_value=fresh) as collect:
+                self.assertEqual(get_history(path, date(2026, 8, 24), date(2026, 8, 25)), fresh)
+                collect.assert_called_once()
+            with patch('prime.history.collect_history') as collect:
+                self.assertEqual(get_history(path, date(2026, 8, 24), date(2026, 8, 25)), fresh)
+                collect.assert_not_called()
 
 
 if __name__ == "__main__":

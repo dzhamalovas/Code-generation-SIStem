@@ -139,7 +139,7 @@ def analyze(snapshot: dict, cfg: AnalyticsConfig | None = None, conn: sqlite3.Co
         "factor_analysis": factor,
         "anomalies": anomalies,
         "alerts_to_send": [a for a in anomalies if a["notify"]],
-        "market_context": analyze_market(snapshot),
+        "market_context": analyze_market(snapshot, cfg, checks),
         "external_context": {
             "cbr": snapshot.get("external"),
             "weather_status": (snapshot.get("weather") or {}).get("status"),

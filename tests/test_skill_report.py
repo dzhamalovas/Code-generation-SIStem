@@ -96,6 +96,36 @@ class SkillReportTests(TestCase):
                 main(['render', '--data', str(bundle), '--insights', str(insights), '--output', str(output)])
             self.assertEqual(output.read_bytes(), previous)
 
+    def test_daily_diagnostics_and_noncanonical_indices_cannot_bypass_validation(self):
+        result, _ = analyze(make_snapshot(date(2026, 8, 31)))
+        for pointer in ('/daily_series/13/observed_revenue', '/daily_series/13/revenue',
+                        '/daily_series/-1/day', '/daily_series/013/day', '/daily_series/1x/day',
+                        '/daily_series/13/~2revenue', '/factor_analysis/current_revenue'):
+            with self.subTest(pointer=pointer), self.assertRaises(ValueError):
+                validate_insights(result, insights_for(result, pointer))
+        for pointer in ('/daily_series/13/reliable', '/daily_series/13/day', '/factor_analysis/status'):
+            validate_insights(result, insights_for(result, pointer))
+        validate_insights(self.result, insights_for(self.result, '/daily_series/13/revenue'))
+        for value in (float('nan'), float('inf'), -float('inf')):
+            result['diagnostic'] = value
+            with self.assertRaises(ValueError):
+                validate_insights(result, insights_for(result, '/diagnostic'))
+        stale = deepcopy(self.result)
+        stale['daily_series'][13]['reliable'] = False
+        with self.assertRaises(ValueError):
+            validate_insights(stale, insights_for(stale, '/daily_series/13/revenue'))
+        stale['factor_analysis']['status'] = 'unavailable'
+        with self.assertRaises(ValueError):
+            validate_insights(stale, insights_for(stale, '/factor_analysis/delta'))
+
+    def test_external_source_timestamp_is_allowed_and_renders_as_metadata(self):
+        self.result['external_context']['sberindex'] = {
+            'status': 'retrospective', 'week_end': '2026-03-01',
+            'change_yoy_percent': '3.58', 'observed_at': '2026-12-17T16:00:00+00:00'}
+        insights = insights_for(self.result, '/external_context/sberindex/observed_at')
+        validate_insights(self.result, insights)
+        self.assertTrue(format_skill_pdf(self.result, insights).startswith(b'%PDF-'))
+
     def test_pdf_uses_real_fact_values_and_discloses_retrospective_cache(self):
         self.result['metrics']['day']['revenue']['value'] = '1234567.89'
         self.result['external_context']['sberindex'] = {

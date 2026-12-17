@@ -4,7 +4,9 @@ import argparse
 from datetime import date
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
+import re
 
 from prime.analysis import read_analysis
 from prime.reporting import write_report
@@ -19,25 +21,44 @@ def resolve(result: dict, pointer: str):
     """Прочитать скаляр по JSON Pointer; не принимать пустые/отсутствующие данные."""
     if not isinstance(pointer, str) or not pointer.startswith('/'):
         raise ValueError('Ссылка на факт должна быть JSON Pointer, начинающимся с /')
+    tokens = pointer[1:].split('/')
+    if any(re.search(r'~(?:[^01]|$)', token) for token in tokens):
+        raise ValueError('Некорректное экранирование JSON Pointer')
+    tokens = [token.replace('~1', '/').replace('~0', '~') for token in tokens]
+    if any(token in ('observed', 'observed_revenue') for token in tokens):
+        raise ValueError('Диагностические observed нельзя использовать как бизнес-факт')
     value = result
     try:
-        for token in pointer[1:].split('/'):
-            token = token.replace('~1', '/').replace('~0', '~')
-            value = value[int(token)] if isinstance(value, list) else value[token]
+        for token in tokens:
+            if isinstance(value, list):
+                if not re.fullmatch(r'0|[1-9][0-9]*', token):
+                    raise ValueError('Некорректный индекс JSON Pointer')
+                value = value[int(token)]
+            else:
+                value = value[token]
     except (KeyError, IndexError, ValueError, TypeError):
         raise ValueError(f'В расчётах нет факта {pointer}') from None
     if value is None or not isinstance(value, (str, int, float, bool)):
         raise ValueError(f'Факт {pointer} не содержит доступного скалярного значения')
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f'Факт {pointer} содержит неконечное значение')
     # Диагностические observed нельзя выдавать за достоверный бизнес-показатель.
-    if pointer.startswith('/metrics/'):
-        parts = pointer.split('/')
-        if len(parts) != 5 or parts[4] != 'value':
+    if tokens[0] == 'metrics':
+        if len(tokens) != 4 or tokens[3] != 'value':
             raise ValueError('Ссылаться на метрику можно только через её value')
-        if result['metrics'][parts[2]][parts[3]]['status'] == 'unreliable':
+        if result['metrics'][tokens[1]][tokens[2]]['status'] not in ('ok', 'warning'):
             raise ValueError(f'Недостоверная метрика: {pointer}')
-    if pointer.startswith('/market_context/metrics/'):
-        parts = pointer.split('/')
-        if (len(parts) != 5 or parts[4] not in ('current', 'previous', 'yoy_percent', 'delta_pp')
+    if tokens[0] == 'daily_series':
+        if len(tokens) != 3:
+            raise ValueError('Ссылка на дневной ряд должна вести на скаляр дня')
+        row = result['daily_series'][int(tokens[1])]
+        if tokens[2] in result['metric_titles'] and row.get('reliable') is not True:
+            raise ValueError(f'Недостоверный день: {pointer}')
+    if tokens[0] == 'factor_analysis' and tokens[1:] not in (['status'], ['reason']):
+        if result['factor_analysis']['status'] not in ('ok', 'warning'):
+            raise ValueError(f'Недостоверный факторный анализ: {pointer}')
+    if tokens[:2] == ['market_context', 'metrics']:
+        if (len(tokens) != 4 or tokens[3] not in ('current', 'previous', 'yoy_percent', 'delta_pp')
                 or result['market_context']['status'] not in ('ok', 'warning')):
             raise ValueError(f'Недостоверный показатель контекста: {pointer}')
     return value

@@ -52,7 +52,7 @@ def evidence_label(result, pointer):
         if parts[-1] in labels:
             percent = f'{float(value) * 100:+.1f}'.replace('.', ',')
             return f'{labels[parts[-1]]}, день: {percent}%'
-    if parts[1:3] == ['external_context', 'sberindex']:
+    if parts[1:3] == ['external_context', 'sberindex'] and parts[-1] == 'change_yoy_percent':
         return f"СберИндекс, расходы на продовольствие: {sber_percent(str(value))}% год к году"
     if parts[1:3] == ['market_context', 'metrics']:
         title = TITLES[parts[3]]

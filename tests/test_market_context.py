@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, text
 
 from analytics_fixtures import make_snapshot, make_grocery_snapshot
 from prime.analysis import analyze
-from prime.market_context import (analyze_market, comparison_window, grocery_sql, market_lines,
+from prime.market_context import (analyze_market, comparison_window, grocery_sql, grocery_source_sql, market_lines,
                                   query_params)
 from prime.skill_report import resolve
 from prime.telegram_format import format_telegram_report
@@ -83,6 +83,53 @@ class MarketContextTests(TestCase):
         self.assertEqual(analyze_market(snapshot)['metrics'], {})
         self.assertEqual(analyze_market({})['status'], 'unavailable')
 
+    def test_partial_transaction_feed_in_either_week_hides_business_comparison(self):
+        for period in ('previous', 'current'):
+            for count in (0, 400, 2000):
+                with self.subTest(period=period, count=count):
+                    snapshot = make_grocery_snapshot()
+                    raw = snapshot['grocery_context']
+                    day = raw['periods'][period][0]
+                    for row in raw['source_counts']:
+                        if row['period'] == period and row['day'] == day:
+                            row['count'] = count
+                    result = analyze_market(snapshot)
+                    self.assertEqual(result['status'], 'unreliable')
+                    self.assertEqual(result['metrics'], {})
+                    self.assertIn(day, result['source_quality']['issues'])
+
+    def test_transaction_warnings_propagate_but_sessions_and_payments_are_independent(self):
+        for defect in ('transactions', 'service_usage', 'payments'):
+            with self.subTest(defect=defect):
+                snapshot = {**make_snapshot(date(2026, 3, 2)), **make_grocery_snapshot()}
+                if defect == 'payments':
+                    snapshot['payments_daily'][-3]['invalid_amounts'] = 1
+                else:
+                    row = next(r for r in snapshot['source_counts']
+                               if r['day'] == '2026-03-01' and r['source'] == defect)
+                    row['invalid'] = row['count'] // 2
+                result, _ = analyze(snapshot)
+                market = result['market_context']
+                if defect == 'transactions':
+                    self.assertEqual(market['status'], 'unreliable')
+                    self.assertEqual(market['metrics'], {})
+                    self.assertIn('сравнение скрыто', format_telegram_report(result))
+                else:
+                    self.assertTrue(market['metrics'])
+
+    def test_old_snapshot_requires_rebuild_and_short_baseline_is_disclosed(self):
+        snapshot = make_grocery_snapshot()
+        del snapshot['grocery_context']['source_counts']
+        self.assertEqual(analyze_market(snapshot)['metrics'], {})
+        snapshot = make_grocery_snapshot()
+        raw = snapshot['grocery_context']
+        raw['source_counts'] = [r for r in raw['source_counts']
+                                if r['day'] >= raw['periods'][r['period']][0]]
+        market = analyze_market(snapshot)
+        self.assertEqual(market['status'], 'warning')
+        self.assertTrue(market['metrics'])
+        self.assertIn('недостаточно предыдущей истории', '\n'.join(market_lines({'market_context': market})))
+
 
 @skipUnless(os.environ.get('PRIME_TEST_POSTGRES_DSN'), 'Нужен отдельный тестовый PostgreSQL')
 class GrocerySQLTests(TestCase):
@@ -122,9 +169,22 @@ class GrocerySQLTests(TestCase):
             purchase(old, '2026-02-24', 999, 5, status='reversed')
             purchase(old, '2026-02-24', 999, 5, mcc=5812)
             purchase(old, '2026-03-02', 999, 5)
+            for period in ('previous', 'current'):
+                params = query_params(window)
+                start_key = 'market_source_start' if period == 'current' else 'market_previous_source_start'
+                end_key = 'market_end' if period == 'current' else 'market_previous_end'
+                conn.execute(text("""INSERT INTO transactions
+                    SELECT md5(d::text || n::text)::uuid, :client, d, 100, 5812, null, 'success'
+                    FROM generate_series(CAST(:start AS timestamptz),
+                         CAST(:end AS timestamptz) - interval '1 day', interval '1 day') d
+                    CROSS JOIN generate_series(1, 100) n"""),
+                    {'client': old, 'start': params[start_key], 'end': params[end_key]})
             def calculate():
                 rows = [dict(r) for r in conn.execute(text(grocery_sql('pg_temp')), query_params(window)).mappings()]
-                return analyze_market({'grocery_context': {'status': 'ok', 'periods': window, 'rows': rows}})
+                counts = [dict(r) for r in conn.execute(text(grocery_source_sql('pg_temp')),
+                                                       query_params(window)).mappings()]
+                return analyze_market({'grocery_context': {'status': 'ok', 'periods': window, 'rows': rows,
+                                                          'source_counts': counts}})
             result = calculate()
             self.assertEqual(result['metrics']['spend']['previous'], '300.00')
             self.assertEqual(result['metrics']['spend']['current'], '150.00')

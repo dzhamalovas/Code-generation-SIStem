@@ -3,6 +3,9 @@
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
+from prime.quality import source_volume_issues
+from prime.thresholds import AnalyticsConfig
+
 
 GROCERY_CATEGORY = "Продовольственные магазины"
 TITLES = {
@@ -46,7 +49,21 @@ def query_params(window: dict) -> dict:
         return datetime.combine(date.fromisoformat(value), time.min, tzinfo=timezone.utc)
     return {"market_start": utc(window["current"][0]), "market_end": utc(window["current"][1]),
             "market_previous_start": utc(window["previous"][0]),
-            "market_previous_end": utc(window["previous"][1])}
+            "market_previous_end": utc(window["previous"][1]),
+            "market_source_start": utc(window["current"][0]) - timedelta(days=28),
+            "market_previous_source_start": utc(window["previous"][0]) - timedelta(days=28)}
+
+
+def grocery_source_sql(schema: str) -> str:
+    """Дневной объём всего потока транзакций за недели и их отдельные базы полноты."""
+    return f"""
+        SELECT CASE WHEN occurred_at >= :market_source_start THEN 'current' ELSE 'previous' END AS period,
+               (occurred_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS count
+        FROM {schema}.transactions
+        WHERE (occurred_at >= :market_source_start AND occurred_at < :market_end)
+           OR (occurred_at >= :market_previous_source_start AND occurred_at < :market_previous_end)
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """
 
 
 def grocery_sql(schema: str) -> str:
@@ -86,7 +103,7 @@ def _value(value):
     return str(value.quantize(Decimal("0.01"))) if value is not None else None
 
 
-def analyze_market(snapshot: dict) -> dict:
+def analyze_market(snapshot: dict, cfg: AnalyticsConfig | None = None, checks=()) -> dict:
     raw = snapshot.get("grocery_context")
     source = snapshot.get("sber_grocery") or {"status": "missing"}
     result = {"status": "unavailable", "source": source, "metrics": {}, "limitations": LIMITATIONS}
@@ -95,6 +112,35 @@ def analyze_market(snapshot: dict) -> dict:
     result.update(periods=raw["periods"], cohort_before=raw["periods"]["cohort_before"])
     if raw["status"] != "ok":
         return {**result, "reason": "В учебной базе недостаточно истории для сравнения год к году."}
+    if "source_counts" not in raw:
+        return {**result, "reason": "В срезе нет проверки полноты транзакций за обе недели; пересоберите отчёт."}
+    cfg = cfg or AnalyticsConfig()
+    source_issues, unknown = {}, []
+    period_days = set()
+    for period in ("previous", "current"):
+        start = date.fromisoformat(raw["periods"][period][0])
+        targets = [start + timedelta(days=i) for i in range(7)]
+        period_days.update(d.isoformat() for d in targets)
+        counts = {date.fromisoformat(str(r["day"])): int(r["count"]) for r in raw["source_counts"]
+                  if r["period"] == period}
+        issues, not_checked = source_volume_issues(counts, targets, cfg)
+        source_issues.update({d.isoformat(): message for d, message in issues.items()})
+        unknown.extend(d.isoformat() for d in not_checked)
+    # Остальные инварианты текущего потока также влияют на продуктовые метрики.
+    # Проблема только с сессиями или с платежами не блокирует независимые покупки.
+    for check in checks:
+        if check.check_id == "other_sources":
+            issues = check.details.get("by_source", {}).get("transactions", {})
+            source_issues.update({d: "; ".join(messages) for d, messages in issues.items() if d in period_days})
+        if check.check_id == "expected_dates":
+            for d in check.details.get("missing_other_sources", {}).get("transactions", []):
+                if d in period_days:
+                    source_issues[d] = "нет строк транзакций"
+    result["source_quality"] = {"issues": source_issues, "unknown_days": unknown}
+    if source_issues:
+        return {**result, "status": "unreliable",
+                "reason": "Неполные или некорректные транзакции; продуктовое сравнение скрыто. "
+                          + "; ".join(f"{d}: {message}" for d, message in sorted(source_issues.items()))}
     rows = raw["rows"]
     totals = {r["period"]: r for r in rows if int(r["weekly"]) == 1}
     for period in ("previous", "current"):
@@ -128,7 +174,7 @@ def analyze_market(snapshot: dict) -> dict:
             "delta_pp": _value(current - previous)
                 if key == "own_share_percent" and current is not None and previous is not None else None,
         }
-    result["status"] = "warning" if any(result["excluded_amounts"].values()) else "ok"
+    result["status"] = "warning" if any(result["excluded_amounts"].values()) or unknown else "ok"
     result["question"] = "Клиенты покупают меньше продуктов в целом или меньше используют наши сервисы?"
     result["next_step"] = (
         "Сначала сопоставьте число покупателей и траты на покупателя. Затем проверьте долю наших сервисов: "
@@ -179,6 +225,8 @@ def market_lines(result: dict, *, compact=False) -> list[str]:
         excluded = context["excluded_amounts"]
         lines.append(f"Исключены успешные покупки с некорректной суммой: "
                      f"год назад {excluded['previous']}, сейчас {excluded['current']}.")
+        if context.get("source_quality", {}).get("unknown_days"):
+            lines.append("Для части дней недостаточно предыдущей истории для оценки полноты транзакций.")
     else:
         lines.append(context["reason"])
     if source.get("status") in ("ok", "retrospective"):
