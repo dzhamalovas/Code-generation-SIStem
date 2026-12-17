@@ -32,20 +32,51 @@ class TelegramSettings:
 
     @classmethod
     def from_env(cls) -> "TelegramSettings":
-        token = os.environ.get("PRIME_TELEGRAM_BOT_TOKEN", "").strip()
-        chat = os.environ.get("PRIME_TELEGRAM_CHAT_ID", "").strip()
-        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
-            raise TelegramError("Укажите токен бота в PRIME_TELEGRAM_BOT_TOKEN в .env.")
-        if not re.fullmatch(r"-?[1-9]\d{0,15}", chat):
-            raise TelegramError("Укажите числовой chat_id в PRIME_TELEGRAM_CHAT_ID в .env.")
-        return cls(token=token, chat_id=int(chat))
+        return cls(token=bot_token(), chat_id=configured_chat_id(required=True))
+
+
+def bot_token() -> str:
+    token = os.environ.get("PRIME_TELEGRAM_BOT_TOKEN", "").strip()
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
+        raise TelegramError("Укажите токен бота в PRIME_TELEGRAM_BOT_TOKEN в .env.")
+    return token
+
+
+def configured_chat_id(*, required: bool = False) -> int | None:
+    value = os.environ.get("PRIME_TELEGRAM_CHAT_ID", "").strip()
+    if not value and not required:
+        return None
+    if not re.fullmatch(r"-?[1-9]\d{0,15}", value):
+        raise TelegramError("Укажите числовой chat_id в PRIME_TELEGRAM_CHAT_ID в .env.")
+    return int(value)
+
+
+def admin_user_id() -> int:
+    value = os.environ.get("PRIME_TELEGRAM_ADMIN_USER_ID", "").strip()
+    if not value:
+        legacy_chat = configured_chat_id()
+        if legacy_chat is not None and legacy_chat > 0:
+            return legacy_chat
+    if not re.fullmatch(r"[1-9]\d{0,15}", value):
+        raise TelegramError("Укажите числовой ID администратора в PRIME_TELEGRAM_ADMIN_USER_ID в .env.")
+    return int(value)
+
+
+def json_request(token: str, method: str, fields: dict) -> Request:
+    return Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=json.dumps(fields, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+
+
+def call_api(token: str, method: str, fields: dict, *, timeout: int = 15):
+    return response_result(json_request(token, method, fields), timeout)
 
 
 def send_message(settings: TelegramSettings, text: str) -> int:
-    request = Request(
-        f"https://api.telegram.org/bot{settings.token}/sendMessage",
-        data=json.dumps({"chat_id": settings.chat_id, "text": text, "parse_mode": "HTML"}, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+    request = json_request(
+        settings.token, "sendMessage", {"chat_id": settings.chat_id, "text": text, "parse_mode": "HTML"},
     )
     return send_request(settings, request)
 
@@ -73,9 +104,9 @@ def send_document(settings: TelegramSettings, filename: str, pdf: bytes, reply_t
     return send_request(settings, request)
 
 
-def send_request(settings: TelegramSettings, request: Request) -> int:
+def response_result(request: Request, timeout: int):
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=timeout) as response:
             payload = json.load(response)
     except HTTPError as exc:
         # HTTPError содержит URL с токеном; наружу передаём только код.
@@ -87,7 +118,11 @@ def send_request(settings: TelegramSettings, request: Request) -> int:
 
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         raise TelegramError("Telegram не подтвердил доставку. Проверьте чат.")
-    message = payload.get("result")
+    return payload.get("result")
+
+
+def send_request(settings: TelegramSettings, request: Request) -> int:
+    message = response_result(request, 15)
     if isinstance(message, dict):
         chat = message.get("chat")
         message_id = message.get("message_id")

@@ -424,6 +424,35 @@ class CommandTests(TestCase):
         self.assertIn("<code>A&amp;B &lt;test&gt;</code>", report)
 
 
+    def test_replay_calculates_once_and_continues_if_one_subscriber_cannot_receive(self):
+        from prime.bot_members import Members
+        from prime.telegram import TelegramError
+
+        self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",
+                        PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="")
+        self.storage.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.storage)) as conn:
+            members = Members(conn)
+            for user in (10, 20, 30):
+                members.register(user, user, "Участник", "", is_admin=False)
+                members.apply(user, "Участник команды")
+            for user in (10, 20):
+                members.decide(user, approve=True)
+                members.set_subscription(user, True)
+
+        def send(conn, settings, result, pdf):
+            if settings.chat_id == 10:
+                raise TelegramError("Чат недоступен")
+
+        with patch("prime.cli.send_telegram", side_effect=send) as delivery:
+            code, _, error = self.command("replay", "--telegram")
+        self.assertEqual(code, 1)
+        self.assertIn("Чат 10", error)
+        self.database.assert_called_once()
+        self.assertEqual([call.args[1].chat_id for call in delivery.call_args_list], [10, 20])
+        self.assertIs(delivery.call_args_list[0].args[3], delivery.call_args_list[1].args[3])
+        self.assertEqual(self.query("SELECT last_completed FROM replay_progress"), [("2026-06-10",)])
+
     def test_replay_does_not_repeat_existing_delivery_and_sends_next_date(self):
         self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",
                         PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="42")
