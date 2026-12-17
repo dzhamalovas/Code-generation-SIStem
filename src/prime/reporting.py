@@ -103,6 +103,11 @@ def format_report(result: dict) -> str:
                          "в то время значение могло быть неизвестно или отличаться из-за пересмотра.")
     else:
         lines.append("- СберИндекс — нет данных за подходящий период.")
+    if sber.get("refresh_status") == "unavailable":
+        if sber["status"] in ("ok", "retrospective"):
+            lines.append("  Не удалось обновить СберИндекс: используется сохранённая версия.")
+        else:
+            lines.append("  Не удалось обновить СберИндекс; подходящих сохранённых данных нет.")
 
     lines.append("\nДопущения и ограничения")
     lines.extend(f"- {text}" for text in result["limitations"])
