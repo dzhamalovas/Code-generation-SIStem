@@ -606,16 +606,44 @@ def check_weekly_keys(window: Window) -> CheckResult:
         affects=["paying_subscriptions", "factor_analysis"] if problems else [], details=problems)
 
 
-def check_external(snapshot: dict) -> CheckResult:
-    cbr = (snapshot.get("external") or {}).get("status", "missing")
-    weather = (snapshot.get("weather") or {}).get("status", "missing")
-    calendar = (snapshot.get("calendar") or {}).get("status", "missing")
-    status = PASS if cbr == "ok" else WARN
+EXTERNAL_SOURCE_NAMES = {"weather": "Open-Meteo", "calendar": "Производственный календарь"}
+EXTERNAL_STATUS_LABELS = {"ok": "данные получены", "not_requested": "данные не запрашивались"}
+
+
+def context_check(weather: str | None, calendar: str | None) -> CheckResult:
+    details = {"weather": weather or "missing", "calendar": calendar or "missing"}
+    message = ". ".join(f"{EXTERNAL_SOURCE_NAMES[key]} — {EXTERNAL_STATUS_LABELS.get(value, 'данные недоступны')}"
+                        for key, value in details.items())
+    if all(value == "not_requested" for value in details.values()):
+        status = SKIPPED
+    else:
+        status = PASS if all(value == "ok" for value in details.values()) else WARN
     return CheckResult(
-        "external_sources", "Внешние источники", status,
-        f"ЦБ: {cbr}; Open-Meteo: {weather}; календарь: {calendar}",
-        "Отчёт формируется без внешних данных с пометкой об их недоступности; бизнес-метрики не затрагиваются.",
-        details={"cbr": cbr, "weather": weather, "calendar": calendar})
+        "external_sources", "Погода и производственный календарь", status, message,
+        "Источники служат справочным контекстом. Бизнес-метрики рассчитываются по данным ПРАЙМ.",
+        details=details,
+    )
+
+
+def check_external(snapshot: dict) -> CheckResult:
+    return context_check((snapshot.get("weather") or {}).get("status"),
+                         (snapshot.get("calendar") or {}).get("status"))
+
+
+def report_view(result: dict) -> dict:
+    """Убрать устаревшие поля при чтении сохранённых отчётов."""
+    sources = result["external_context"]
+    if "cbr" not in sources:
+        return result
+
+    external_check = context_check(sources.get("weather_status"), sources.get("calendar_status"))
+    checks = [external_check.as_dict() if entry["check_id"] == "external_sources" else entry
+              for entry in result["checks"]]
+    status = result["data_status"]
+    if status != "unreliable":
+        status = "warning" if any(entry["status"] == WARN for entry in checks) else "ok"
+    return {**result, "data_status": status, "checks": checks,
+            "external_context": {key: value for key, value in sources.items() if key != "cbr"}}
 
 
 def run_checks(snapshot: dict, window: Window, cfg: AnalyticsConfig):

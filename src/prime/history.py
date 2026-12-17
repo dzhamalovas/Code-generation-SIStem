@@ -169,7 +169,7 @@ def snapshot_from_history(history: dict, report_date: date) -> dict:
         "baseline_payment_amounts": pick("payment_amounts", base),
         "baseline_ended_keys": pick("ended_keys", base),
         "tariff_overlaps": [dict(r) for r in history.get("tariff_overlaps", [])],
-        "external": {"status": "not_requested"}, "weather": {"status": "not_requested"},
+        "weather": {"status": "not_requested"},
         "calendar": {"status": "not_requested"},
         "assumptions": {"version": 1, "note": "срез нарезан из истории для калибровки"},
     }

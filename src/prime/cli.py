@@ -67,10 +67,9 @@ def log_saved(result: dict) -> None:
         status = check["status"]
         checks[status] = checks.get(status, 0) + 1
     sources = result["external_context"]
-    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. ЦБ %s, погода %s, календарь %s, СберИндекс %s",
+    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. Погода %s, календарь %s, СберИндекс %s",
                 result["report_date"], result["data_status"], checks, len(result["alerts_to_send"]),
-                (sources["cbr"] or {}).get("status"), sources["weather_status"], sources["calendar_status"],
-                sources.get("sberindex"))
+                sources["weather_status"], sources["calendar_status"], sources.get("sberindex"))
 
 
 def save_replay_progress(conn: sqlite3.Connection, day: date) -> None:

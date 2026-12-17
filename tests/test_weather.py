@@ -46,7 +46,6 @@ class WeatherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch('prime.weather.urlopen', side_effect=URLError('offline')) as request, \
              patch('prime.weather.time.sleep'), \
-             patch('prime.data.fetch_usd_rate', return_value={'status': 'ok'}), \
              patch('prime.data.fetch_calendar', return_value={'status': 'ok'}):
             path = Path(directory) / 'data.sqlite3'
             result = load_snapshot(date(2026, 8, 24), path, engine=FakeEngine())

@@ -145,7 +145,6 @@ def make_snapshot(report_date: date, overrides: dict | None = None, baseline: bo
             "payment_links": [], "possible_duplicates": [], "ended_subscriptions": [], "source_counts": [],
             "paying_subscriptions_weekly": [], "payment_amounts": [], "ended_keys": [],
             "tariff_overlaps": [{"overlapping_pairs": 2}],
-            "external": {"status": "ok", "source": "CBR", "rub_per_usd": Decimal("90.1")},
             "weather": {"status": "ok"}, "calendar": {"status": "ok"},
             "assumptions": {"version": 1}}
     weekly = {"previous": 0, "current": 0}

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from prime.analysis import read_analysis
+from prime.quality import report_view
 from prime.reporting import write_report
 
 
@@ -120,6 +121,7 @@ def main(argv=None) -> int:
             result = read_analysis(args.storage, args.date)
             if result is None:
                 raise ValueError('За эту дату нет расчётов. Сначала выполните prime report')
+            result = report_view(result)
             bundle = {'schema_version': 1, 'data_sha256': data_hash(result), 'result': result}
             write_report(args.output, json.dumps(bundle, ensure_ascii=False, indent=2))
         else:

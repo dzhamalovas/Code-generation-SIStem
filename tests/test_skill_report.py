@@ -140,3 +140,14 @@ class SkillReportTests(TestCase):
         self.assertIn('после даты отчёта', displayed)
         self.assertIn('Обновление СберИндекса не удалось', displayed)
         self.assertIn('Выводы подготовлены ИИ', displayed)
+
+    def test_legacy_currency_check_does_not_reach_skill_pdf(self):
+        self.result['external_context']['cbr'] = {'status': 'ok', 'rub_per_usd': '987.65'}
+        external = next(check for check in self.result['checks'] if check['check_id'] == 'external_sources')
+        external.update(status='warn', message='ЦБ: unavailable')
+        with patch('prime.skill_report_pdf.Paragraph', wraps=Paragraph) as paragraphs:
+            pdf = format_skill_pdf(self.result, insights_for(self.result))
+        displayed = '\n'.join(call.args[0] for call in paragraphs.call_args_list)
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        self.assertNotIn('ЦБ', displayed)
+        self.assertIn('Open-Meteo', displayed)
