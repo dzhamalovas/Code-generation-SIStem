@@ -92,6 +92,81 @@ tail -n 40 logs/prime.log
 
 Чтобы приостановить расписание на текущий сеанс или перед изменением времени, выгрузите задание командой `launchctl bootout "gui/$(id -u)/local.prime-monitor.replay"`. Затем при необходимости обновите plist и загрузите его снова. После окончания исторических данных обычный запуск штатно завершится.
 
+## Ежедневный replay на сервере (Linux, cron)
+
+Рабочий экземпляр мониторинга развёрнут на VPS Beget Cloud (Ubuntu). Отчёты и алёрты отправляются в общую Telegram-группу команды. Ниже описаны развёртывание на чистом сервере, расписание и обновление кода.
+
+### Развёртывание
+
+Под `root` создайте отдельного пользователя без пароля и передайте ему SSH-ключ. Дальше всё выполняется от его имени.
+
+```bash
+adduser --disabled-password --gecos "" prime
+rsync --archive --chown=prime:prime ~/.ssh /home/prime
+```
+
+Под пользователем `prime` установите uv, склонируйте проект и установите зависимости:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+git clone https://github.com/dzhamalovas/Code-generation-SIStem.git ~/prime-monitor
+cd ~/prime-monitor
+uv sync
+cp .env.example .env
+chmod 600 .env
+```
+
+В `.env` задайте `PRIME_DSN`, `PRIME_SCHEMA`, `PRIME_TELEGRAM_BOT_TOKEN`, `PRIME_TELEGRAM_CHAT_ID` и `PRIME_REPLAY_START_DATE`. Права `600` оставляют файл доступным только владельцу. Если порт `5432` учебной базы недоступен из сети сервера, укажите в `PRIME_DSN` порт `443`. Проверить доступность можно так:
+
+```bash
+timeout 5 bash -c '</dev/tcp/62.83.95.62/5432' && echo "5432 открыт" || echo "5432 закрыт"
+```
+
+Для группового чата добавьте бота в группу и отправьте в ней команду `/start@имя_бота`. Числовой `chat_id` группы (отрицательное число) берётся из ответа [`getUpdates`](https://core.telegram.org/bots/api#getupdates). Проверка подключения и отправки:
+
+```bash
+uv run prime report --date 2026-06-10
+uv run prime report --date 2026-06-10 --telegram
+```
+
+### Расписание
+
+Расписание задаётся в `crontab -e` пользователя `prime`:
+
+```
+17 6 * * * cd /home/prime/prime-monitor && /home/prime/.local/bin/uv run prime replay --telegram >> /home/prime/prime-monitor/logs/cron.log 2>&1
+```
+
+Часы сервера идут в UTC, поэтому запуск происходит ежедневно в 06:17 UTC, то есть в 09:17 по Москве. Минута выбрана не на начало часа, чтобы не совпадать с массовыми заданиями. `cd` нужен, потому что `.env`, `data/prime.sqlite3` и `logs/` читаются относительно корня проекта. Путь к uv указан полностью: cron не загружает профиль пользователя и не видит `~/.local/bin` в `PATH`.
+
+Каждый запуск обрабатывает одну следующую дату истории. Прогресс хранится в таблице `replay_progress` в SQLite, поэтому после перезагрузки сервера или сбоя продолжение начинается с первой необработанной даты. Служба cron запускается вместе с системой. Проверить её после перезагрузки:
+
+```bash
+uptime
+systemctl is-active cron
+crontab -l
+```
+
+### Журналы
+
+```bash
+tail -n 60 ~/prime-monitor/logs/prime.log
+tail -n 30 ~/prime-monitor/logs/cron.log
+```
+
+В `logs/prime.log` видны время запуска, дата отчёта, статусы источников и проверок, строка «Прогресс replay сохранён за …» и тип ошибки при сбое. В `logs/cron.log` попадает вывод процесса, в том числе ошибки, возникшие до запуска Python.
+
+### Обновление кода
+
+```bash
+cd ~/prime-monitor
+git pull
+uv sync
+```
+
+Расписание и `.env` при обновлении не меняются. Если новая версия добавляет переменные окружения или флаги CLI, обновите `.env` или строку cron.
+
 ## Дашборд
 
 Из корня проекта установите зависимости и запустите приложение.
