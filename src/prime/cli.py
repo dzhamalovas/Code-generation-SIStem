@@ -14,10 +14,11 @@ from dotenv import find_dotenv, load_dotenv
 from prime.analysis import analyze, write_analysis
 from prime.config import DatabaseConfigError
 from prime.data import FIRST_REPORT_DATE, LAST_REPORT_DATE, collect_snapshot
+from prime.report_pdf import format_pdf
 from prime.reporting import format_report, write_report
 from prime.sberindex import SberIndexError, download_weekly, report_context, store_vintage
 from prime.storage import read_snapshot_from, write_snapshot
-from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report
+from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report, deliver_report_pdf
 from prime.telegram_format import format_telegram_alert, format_telegram_report
 
 
@@ -99,7 +100,8 @@ def run_date(conn: sqlite3.Connection, day: date, schema: str) -> dict:
     return result
 
 
-def send_telegram(conn: sqlite3.Connection, settings: TelegramSettings, result: dict) -> None:
+def send_telegram(conn: sqlite3.Connection, settings: TelegramSettings, result: dict,
+                  pdf: bytes | None = None) -> None:
     day = result["report_date"]
     errors = []
     try:
@@ -109,6 +111,19 @@ def send_telegram(conn: sqlite3.Connection, settings: TelegramSettings, result: 
             print(f"Отчёт за {day} уже отправлен в Telegram.")
     except TelegramError as exc:
         errors.append(f"Отчёт за {day} — {exc}")
+    else:
+        try:
+            if pdf is None:
+                pdf = format_pdf(result)
+        except Exception as exc:
+            logger.error("Ошибка формирования PDF за %s (%s)", day, type(exc).__name__)
+            errors.append(f"Не удалось сформировать PDF за {day}. См. logs/prime.log.")
+        else:
+            try:
+                if deliver_report_pdf(conn, settings, day, pdf):
+                    print(f"PDF за {day} отправлен в Telegram.")
+            except TelegramError as exc:
+                errors.append(f"PDF за {day} — {exc}")
 
     for alert in result["alerts_to_send"]:
         title = alert["title"]
@@ -129,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     report = commands.add_parser("report", help="Сформировать отчёт за указанную дату")
     report.add_argument("--date", required=True, type=report_date, help="Дата отчёта, ГГГГ-ММ-ДД")
-    report.add_argument("--output", type=Path, help="Записать текстовый отчёт в файл")
+    report.add_argument("--output", type=Path, help="Записать отчёт в файл. Для PDF укажите имя с расширением .pdf")
     replay_command = commands.add_parser("replay", help="Обработать следующую дату истории")
     for command in (report, replay_command):
         command.add_argument("--telegram", action="store_true", help="Отправить отчёт и новые алёрты в Telegram")
@@ -190,14 +205,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"История закончилась. Последняя доступная дата отчёта — {LAST_REPORT_DATE}.")
                 return 0
 
+            pdf = None
             if args.command == "report" and args.output:
-                write_report(args.output, format_report(result))
+                if args.output.suffix.lower() == ".pdf":
+                    pdf = format_pdf(result)
+                    write_report(args.output, pdf)
+                else:
+                    write_report(args.output, format_report(result))
                 print(f"Отчёт за {result['report_date']} записан в {args.output}.")
             elif telegram is None:
                 print(format_report(result))
 
             if telegram is not None:
-                send_telegram(conn, telegram, result)
+                send_telegram(conn, telegram, result, pdf)
     except argparse.ArgumentTypeError as exc:
         logger.error("Команда %s не запущена из-за настройки даты", args.command)
         print(str(exc), file=sys.stderr)

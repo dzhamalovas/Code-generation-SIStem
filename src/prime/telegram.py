@@ -1,14 +1,16 @@
-"""Доставка текстового отчёта через Telegram Bot API."""
+"""Доставка отчётов и алёртов через Telegram Bot API."""
 
 import json
 import logging
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,33 @@ def send_message(settings: TelegramSettings, text: str) -> int:
         data=json.dumps({"chat_id": settings.chat_id, "text": text, "parse_mode": "HTML"}, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
+    return send_request(settings, request)
+
+
+def send_document(settings: TelegramSettings, filename: str, pdf: bytes, reply_to: int) -> int:
+    boundary = uuid4().hex
+    parts = []
+    fields = {
+        "chat_id": str(settings.chat_id),
+        "reply_parameters": json.dumps({"message_id": reply_to, "allow_sending_without_reply": True}),
+    }
+    for key, value in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
+    parts.extend((
+        (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+         'Content-Type: application/pdf\r\n\r\n').encode(),
+        pdf,
+        f"\r\n--{boundary}--\r\n".encode(),
+    ))
+    request = Request(
+        f"https://api.telegram.org/bot{settings.token}/sendDocument",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    return send_request(settings, request)
+
+
+def send_request(settings: TelegramSettings, request: Request) -> int:
     try:
         with urlopen(request, timeout=15) as response:
             payload = json.load(response)
@@ -69,6 +98,7 @@ def send_message(settings: TelegramSettings, text: str) -> int:
 
 class DeliveryKind(Enum):
     REPORT = ("telegram_reports", "report_date")
+    DOCUMENT = ("telegram_report_documents", "report_date")
     ALERT = ("telegram_alerts", "incident_id")
 
 
@@ -103,11 +133,9 @@ def save_delivery(conn: sqlite3.Connection, chat_id: int, kind: DeliveryKind, ke
                      (status, message_id, chat_id, key))
 
 
-def deliver_message(conn: sqlite3.Connection, settings: TelegramSettings,
-                    kind: DeliveryKind, key: str, text: str) -> bool:
+def deliver(conn: sqlite3.Connection, settings: TelegramSettings,
+            kind: DeliveryKind, key: str, send: Callable[[], int]) -> bool:
     """Вернуть False, если сообщение с этим ключом уже доставлено в чат."""
-    if len(text) > MAX_MESSAGE_LENGTH:
-        raise TelegramError("Сообщение длиннее 4096 символов. Сохраните полный отчёт через --output.")
     previous = reserve_delivery(conn, settings.chat_id, kind, key)
     if previous == "sent":
         logger.info("Сообщение %s %s уже доставлено в Telegram", kind.name, key)
@@ -116,7 +144,7 @@ def deliver_message(conn: sqlite3.Connection, settings: TelegramSettings,
         raise TelegramError("Есть незавершённая или неподтверждённая попытка отправки. Проверьте чат.")
 
     try:
-        message_id = send_message(settings, text)
+        message_id = send()
     except TelegramError as exc:
         status = "failed" if isinstance(exc, TelegramRejected) else "uncertain"
         save_delivery(conn, settings.chat_id, kind, key, status)
@@ -127,8 +155,24 @@ def deliver_message(conn: sqlite3.Connection, settings: TelegramSettings,
     return True
 
 
+def deliver_message(conn: sqlite3.Connection, settings: TelegramSettings,
+                    kind: DeliveryKind, key: str, text: str) -> bool:
+    if len(text) > MAX_MESSAGE_LENGTH:
+        raise TelegramError("Сообщение длиннее 4096 символов. Сохраните полный отчёт через --output.")
+    return deliver(conn, settings, kind, key, lambda: send_message(settings, text))
+
+
 def deliver_report(conn: sqlite3.Connection, settings: TelegramSettings, report_date: str, text: str) -> bool:
     return deliver_message(conn, settings, DeliveryKind.REPORT, report_date, text)
+
+
+def deliver_report_pdf(conn: sqlite3.Connection, settings: TelegramSettings, report_date: str, pdf: bytes) -> bool:
+    reply_to = conn.execute(
+        "SELECT message_id FROM telegram_reports WHERE chat_id = ? AND report_date = ? AND status = 'sent'",
+        (settings.chat_id, report_date),
+    ).fetchone()[0]
+    return deliver(conn, settings, DeliveryKind.DOCUMENT, report_date,
+                   lambda: send_document(settings, f"prime-report-{report_date}.pdf", pdf, reply_to))
 
 
 def deliver_alert(conn: sqlite3.Connection, settings: TelegramSettings, incident_id: str, text: str) -> bool:

@@ -43,6 +43,60 @@ def show_change(metric: str, current, previous) -> str:
     return number(metric, Decimal(str(current)) - Decimal(str(previous)), change=True)
 
 
+def data_issues(result: dict) -> list[dict]:
+    return [check for check in result["checks"]
+            if check["check_id"] != "external_sources" and check["status"] in ("warn", "fail")]
+
+
+def external_sources(result: dict) -> tuple[dict, list[str]]:
+    sources = result["external_context"]
+    cbr = sources["cbr"] or {}
+    unavailable = [label for label, status in (
+        ("курс ЦБ", cbr.get("status")),
+        ("Open-Meteo", sources["weather_status"]),
+        ("производственный календарь", sources["calendar_status"]),
+    ) if status != "ok"]
+    return cbr, unavailable
+
+
+def alert_action(alert: dict, *, include_channel: bool = False) -> str:
+    if alert["rule"] == "ended_spike":
+        channels = alert["details"]["channels"]
+        if channels:
+            channel = f"каналу «{channels[0]['channel']}»" if include_channel else "этому каналу"
+            return f"Проверьте расторжения и массовые отключения по {channel}."
+        return "Проверьте причины расторжений и массовых отключений."
+
+    action = alert["what_to_check"].split("; ", 1)[0].split(". ", 1)[0].strip()
+    if action:
+        return action[0].upper() + action[1:].rstrip(".") + "."
+    return ""
+
+
+def report_summary(result: dict) -> tuple[str, str]:
+    """Дать краткую оценку по готовым проверкам и правилам аналитики."""
+    issues = data_issues(result)
+    if result["data_status"] == "unreliable":
+        failure = next((check for check in issues if check["status"] == "fail"), None)
+        if failure:
+            return "Часть данных недостоверна", f"Что проверить — {failure['title'].lower()}."
+        return "Часть данных недостоверна", "Проверьте полноту загрузки перед оценкой показателей."
+
+    business = [alert for alert in result["anomalies"] if alert["kind"] == "business"]
+    active = [alert for alert in business if alert["triggered"]]
+    if active:
+        lead = next((alert for alert in active if alert["severity"] == "high"), active[0])
+        return lead["title"], alert_action(lead, include_channel=True)
+
+    if issues:
+        return "Есть предупреждения по данным", f"Что проверить — {issues[0]['title'].lower()}."
+    if any(not alert["evaluable"] for alert in business) or not business:
+        return "Оценка аномалий ограничена", "Часть бизнес-правил не удалось проверить. Проверьте полноту истории."
+    if external_sources(result)[1]:
+        return "Бизнес-аномалий не выявлено", "Внешний контекст неполный."
+    return "Бизнес-аномалий не выявлено", "Проверки качества данных прошли."
+
+
 def format_report(result: dict) -> str:
     day = result["metrics"]["day"]
     week = result["metrics"]["current_week"]
@@ -68,8 +122,7 @@ def format_report(result: dict) -> str:
     else:
         lines.append(f"\nФакторный анализ недоступен. {factor['reason']}")
 
-    checks = [check for check in result["checks"] if check["status"] in ("warn", "fail")
-              and check["check_id"] != "external_sources"]
+    checks = data_issues(result)
     if checks:
         lines.append("\nКачество данных")
         lines.extend(f"- {check['title']} — {check['message']}" for check in checks)
@@ -110,14 +163,14 @@ def format_report(result: dict) -> str:
     return "\n".join(lines)
 
 
-def write_report(path: Path, text: str) -> None:
-    """Заменить файл отчёта после полной записи текста."""
+def write_report(path: Path, content: str | bytes) -> None:
+    """Заменить файл отчёта после полной записи."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    handle = NamedTemporaryFile(mode="wb", dir=path.parent, delete=False)
     staging = Path(handle.name)
     try:
         with handle:
-            handle.write(text + "\n")
+            handle.write((content + "\n").encode("utf-8") if isinstance(content, str) else content)
         staging.replace(path)
     finally:
         staging.unlink(missing_ok=True)
