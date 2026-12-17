@@ -12,7 +12,7 @@ import ssl
 import time as clock
 import logging
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import truststore
 
@@ -29,10 +29,14 @@ class SberIndexError(RuntimeError):
 def download_weekly(timeout: float = 15, attempts: int = 3) -> bytes:
     if timeout <= 0 or attempts < 1:
         raise ValueError("Тайм-аут и число попыток должны быть положительными")
+    request = Request(URL, headers={
+        "User-Agent": "prime-monitor/0.1 (educational analytics; CSV client)",
+        "Accept": "text/csv",
+    })
     for attempt in range(attempts):
         try:
             context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            with urlopen(URL, timeout=timeout, context=context) as response:
+            with urlopen(request, timeout=timeout, context=context) as response:
                 raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise SberIndexError("Выгрузка СберИндекса превышает допустимый размер.")
@@ -90,7 +94,18 @@ def store_vintage(conn, raw: bytes, observed_at: datetime | None = None) -> dict
     return {"observed_at": stored_at, "sha256": digest, "rows": len(rows)}
 
 
-def report_context(conn, report_date: date) -> dict:
+def refresh_weekly(conn) -> dict:
+    """Обновить выгрузку; при сетевом сбое или неверном CSV сохранить кэш."""
+    try:
+        saved = store_vintage(conn, download_weekly())
+    except SberIndexError as exc:
+        logger.warning("СберИндекс не обновлён; используем сохранённые данные: %s", exc)
+        return {"refresh_status": "unavailable"}
+    logger.info("СберИндекс обновлён: %s строк, версия %s", saved["rows"], saved["observed_at"])
+    return {"refresh_status": "ok"}
+
+
+def report_context(conn, report_date: date, category: str = CATEGORY) -> dict:
     """Предпочитать доступную к дате версию; иначе явно пометить позднюю."""
     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sber_vintages'").fetchone()
     if not exists:
@@ -106,7 +121,7 @@ def report_context(conn, report_date: date) -> dict:
     if not vintage:
         return {"status": "missing"}
     observed_day = datetime.fromisoformat(vintage[0]).date().isoformat()
-    rows = [row for row in json.loads(vintage[1]) if row["category"] == CATEGORY
+    rows = [row for row in json.loads(vintage[1]) if row["category"] == category
             and row["week_end"] < report_date.isoformat() and row["week_end"] < observed_day]
     if not rows:
         return {"status": "no_period"}

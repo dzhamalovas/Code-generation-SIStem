@@ -222,17 +222,19 @@ def check_key_uniqueness(window: Window) -> CheckResult:
         day = window.days[d]
         if not day.has_payments:
             continue
-        if day.key_count is None:
-            continue
         status_dupes = sum(r.count - r.unique_ids for r in day.statuses.values())
-        if day.key_count != day.key_unique or status_dupes:
+        if (day.key_count is not None and day.key_count != day.key_unique) or status_dupes or day.key_conflicts:
             bad.append(d)
             details[d.isoformat()] = {"rows": day.key_count, "unique_payment_ids": day.key_unique,
-                                      "duplicates_within_status": status_dupes}
-    checked = any(window.days[d].key_count is not None for d in window.window_days)
+                                      "duplicates_within_status": status_dupes, "conflicting_pairs": day.key_conflicts}
+    checked = any(window.days[d].key_count is not None or window.days[d].key_conflicts is not None
+                  for d in window.window_days)
     status = FAIL if bad else (PASS if checked else SKIPPED)
     message = (f"Повторяющиеся payment_id за {_fmt_days(bad)}" if bad
-               else "payment_id уникальны в каждом дне" if checked else "В срезе нет payments_daily_keys")
+               else "payment_id уникальны в днях и между днями загруженного периода"
+               if all(window.days[d].key_conflicts is not None for d in window.window_days)
+               else "payment_id уникальны в каждом дне; в старом срезе нет проверки между днями"
+               if checked else "В срезе нет payments_daily_keys")
     return CheckResult(
         "key_uniqueness", "Уникальность ключей платежей", status, message,
         "Повтор ключа означает двойной счёт: день недостоверен, метрики платежей не публикуются, "
@@ -298,7 +300,7 @@ def check_amounts(window: Window) -> CheckResult:
         if money or other:
             details[d.isoformat()] = {"success_or_refunded": money, "other_statuses": other}
     if fail_days:
-        status, message = FAIL, f"Суммы ≤ 0 или пустые у успешных платежей или возвратов: {_fmt_days(fail_days)}"
+        status, message = FAIL, f"Суммы ≤ 0, пустые или неконечные у успешных платежей или возвратов: {_fmt_days(fail_days)}"
     elif warn_days:
         status, message = WARN, f"Некорректные суммы только у неуспешных попыток: {_fmt_days(warn_days)}"
     else:
@@ -517,6 +519,26 @@ def check_channels(window: Window, cfg: AnalyticsConfig) -> CheckResult:
         days=days, affects=["ended_by_channel"] if unknown else [], details=unknown)
 
 
+def source_volume_issues(counts: dict[date, int], targets: list[date], cfg: AnalyticsConfig) -> tuple[dict, list]:
+    """Общие правила полноты источника: тот же день недели, затем предыдущие 14 дней."""
+    issues, unknown = {}, []
+    for day in targets:
+        count = counts.get(day, 0)
+        if not count:
+            issues[day] = "нет строк источника"
+            continue
+        reference = [counts[d] for d in (day - timedelta(weeks=k) for k in range(1, 5)) if counts.get(d)]
+        if len(reference) < cfg.completeness_min_history:
+            reference = [counts[d] for d in (day - timedelta(days=k) for k in range(1, 15)) if counts.get(d)]
+        if len(reference) < cfg.completeness_min_history:
+            unknown.append(day)
+            continue
+        ratio_ = count / median(reference)
+        if ratio_ < cfg.completeness_min_ratio or ratio_ > cfg.completeness_max_ratio:
+            issues[day] = f"{ratio_:.0%} от обычного объёма"
+    return issues, unknown
+
+
 def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
     """Полнота и инварианты транзакций и сессий (С3; 30.08 — нет транзакций и сессий)."""
     problems: dict[str, list[str]] = {}
@@ -524,6 +546,10 @@ def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
     checked = False
     titles = {"transactions": "транзакций", "service_usage": "сессий"}
     invariants = {"transactions": "покупок с суммой < 0", "service_usage": "сессий, кончившихся до начала"}
+    by_source = {source: {} for source in titles}
+    volumes = {source: source_volume_issues(
+        {d: window.days[d].sources.get(source, 0) for d in window.all_days},
+        [d for d in window.window_days if window.days[d].sources.get(source)], cfg)[0] for source in titles}
     for d in window.window_days:
         day = window.days[d]
         for source in ("transactions", "service_usage"):
@@ -531,15 +557,11 @@ def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
             if not count:
                 continue  # отсутствие источника — check_expected_dates
             checked = True
-            same_weekday = [window.days[r].sources[source] for r in (d - timedelta(weeks=k) for k in range(1, 5))
-                            if r in window.days and window.days[r].sources.get(source)]
-            if len(same_weekday) < cfg.completeness_min_history:
-                same_weekday = _reference(window, d, lambda x: x.sources.get(source) or None, days=14)
-            if len(same_weekday) >= cfg.completeness_min_history:
-                ratio_ = count / median(same_weekday)
-                if ratio_ < cfg.completeness_min_ratio or ratio_ > cfg.completeness_max_ratio:
-                    problems.setdefault(d.isoformat(), []).append(f"{titles[source]} {ratio_:.0%} от обычного")
-                    days_hit.add(d)
+            if d in volumes[source]:
+                message = f"{titles[source]} {volumes[source][d]}"
+                problems.setdefault(d.isoformat(), []).append(message)
+                by_source[source].setdefault(d.isoformat(), []).append(message)
+                days_hit.add(d)
             invalid = day.source_invalid.get(source)
             if invalid is not None:
                 high, usual = _excess(invalid / count, _reference(
@@ -547,8 +569,9 @@ def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
                     if x.sources.get(source) and source in x.source_invalid else None),
                     cfg.invariant_excess_share)
                 if high:
-                    problems.setdefault(d.isoformat(), []).append(
-                        f"{invariants[source]}: {invalid / count:.1%} при обычных {usual:.1%}")
+                    message = f"{invariants[source]}: {invalid / count:.1%} при обычных {usual:.1%}"
+                    problems.setdefault(d.isoformat(), []).append(message)
+                    by_source[source].setdefault(d.isoformat(), []).append(message)
                     days_hit.add(d)
     status = WARN if problems else (PASS if checked else SKIPPED)
     message = ("; ".join(f"{d}: {', '.join(v)}" for d, v in sorted(problems.items())) if problems
@@ -558,7 +581,7 @@ def check_other_sources(window: Window, cfg: AnalyticsConfig) -> CheckResult:
         "other_sources", "Полнота и инварианты транзакций и сессий", status, message,
         "Метрики подписки от этих таблиц не зависят: warn и предупреждение о данных — выгрузка "
         "транзакций или сессий неполная либо в ней всплеск некорректных строк.",
-        days=sorted(days_hit), details=problems)
+        days=sorted(days_hit), details={**problems, "by_source": by_source} if problems else {})
 
 
 def check_weekly_keys(window: Window) -> CheckResult:
@@ -621,10 +644,14 @@ def run_checks(snapshot: dict, window: Window, cfg: AnalyticsConfig):
                 if check.check_id == "day_completeness" and assessments[d].complete is None:
                     continue
                 unreliable.setdefault(d, []).append(check.check_id)
-    # Дни базы (за пределами окна) — только по наличию и полноте.
+    # Дни базы также нельзя использовать с битыми суммами или повторными ключами.
     for d in window.baseline_days:
         if not assessments[d].present or assessments[d].complete is False:
             unreliable.setdefault(d, []).append("baseline_completeness")
+        if window.days[d].status("success").invalid_amounts or window.days[d].status("refunded").invalid_amounts:
+            unreliable.setdefault(d, []).append("baseline_amounts")
+        if window.days[d].key_conflicts:
+            unreliable.setdefault(d, []).append("baseline_keys")
     return checks, assessments, unreliable
 
 

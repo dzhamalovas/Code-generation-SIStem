@@ -188,3 +188,23 @@ def make_snapshot(report_date: date, overrides: dict | None = None, baseline: bo
                 snap["baseline_payment_amounts"].append(_amount_row(day, spec, success, payments))
     # Как после save_snapshot/read_snapshot: даты и деньги — строки.
     return json.loads(json.dumps(snap, default=_json_default, ensure_ascii=False))
+
+
+def make_grocery_snapshot():
+    from prime.market_context import comparison_window
+
+    window = comparison_window(date(2026, 3, 2))
+    rows, source_counts = [], []
+    for period, spend, buyers, own in [('previous', '300', 2, '100'), ('current', '150', 1, '60')]:
+        rows.append(dict(period=period, day=None, weekly=1, source_rows=10, bad_keys=0,
+                         success_rows=2, excluded_amounts=0, buyers=buyers, spend=spend, own_spend=own))
+        start = date.fromisoformat(window[period][0])
+        source_counts.extend(dict(period=period, day=(start + timedelta(days=i)).isoformat(), count=1000)
+                             for i in range(-28, 7))
+        rows.extend(dict(period=period, day=(start + timedelta(days=i)).isoformat(),
+                         weekly=0, source_rows=1) for i in range(7))
+    return {'grocery_context': {'status': 'ok', 'periods': window, 'rows': rows,
+                               'source_counts': source_counts},
+            'sber_grocery': {'status': 'retrospective', 'category': 'Продовольственные магазины',
+                             'week_end': '2026-03-01', 'observed_at': '2026-12-17T12:00:00+00:00',
+                             'change_yoy_percent': '2.87801229', 'refresh_status': 'unavailable'}}

@@ -49,6 +49,7 @@ class Day:
     # Ниже — поля, которые загрузчик даёт только для 14 дней отчёта.
     key_count: int | None = None
     key_unique: int | None = None
+    key_conflicts: int | None = None
     paying_subscriptions: int | None = None
     joined_rows: int | None = None
     link_unique: int | None = None
@@ -116,11 +117,17 @@ def _fill_payments(days: dict[date, Day], rows, hourly_rows, ended_rows) -> None
         day = days.get(as_date(row["day"]))
         if day is None:
             continue
+        amount = as_decimal(row.get("amount"))
+        invalid = as_int(row.get("invalid_amounts"))
+        if not amount.is_finite():
+            # Старый/повреждённый срез: сумма неизвестна. Признак запрещает
+            # публикацию value и использование такого дня в базе правил.
+            amount, invalid = Decimal(0), max(1, invalid)
         day.statuses[str(row["status"])] = StatusRow(
             count=as_int(row.get("payment_count")),
             unique_ids=as_int(row.get("unique_ids", row.get("payment_count"))),
-            amount=as_decimal(row.get("amount")),
-            invalid_amounts=as_int(row.get("invalid_amounts")),
+            amount=amount,
+            invalid_amounts=invalid,
         )
     for row in hourly_rows or []:
         day = days.get(as_date(row["day"]))
@@ -148,6 +155,21 @@ def build_window(snapshot: dict) -> Window:
     _fill_payments(days, snapshot.get("baseline_payments_daily"), snapshot.get("baseline_payments_hourly"),
                    snapshot.get("baseline_ended_subscriptions"))
 
+    def diagnostic_money(day, value):
+        amount = as_decimal(value)
+        if not amount.is_finite():
+            day.statuses.setdefault("success", StatusRow()).invalid_amounts += 1
+            return Decimal(0)
+        return amount
+
+    if "payment_key_conflicts" in snapshot:
+        for day in days.values():
+            day.key_conflicts = 0
+        for row in snapshot["payment_key_conflicts"]:
+            day = days.get(as_date(row["day"]))
+            if day is not None and as_date(row["other_day"]) in days:
+                day.key_conflicts += as_int(row["conflicting_pairs"])
+
     for row in snapshot.get("payments_daily_keys") or []:
         day = days.get(as_date(row["day"]))
         if day is not None:
@@ -166,7 +188,7 @@ def build_window(snapshot: dict) -> Window:
         if day is not None:
             day.possible_duplicates = as_int(row["possible_duplicates"])
             if "duplicate_amount" in row:
-                day.duplicate_amount = as_decimal(row["duplicate_amount"])
+                day.duplicate_amount = diagnostic_money(day, row["duplicate_amount"])
     for row in (snapshot.get("source_counts") or []) + (snapshot.get("baseline_source_counts") or []):
         day = days.get(as_date(row["day"]))
         if day is not None:
@@ -179,9 +201,9 @@ def build_window(snapshot: dict) -> Window:
             day.amounts_checked = as_int(row["checked_payments"])
             day.non_tariff_amounts = as_int(row["non_tariff_amounts"])
             day.above_max_fee = as_int(row["above_max_fee"])
-            day.above_max_fee_amount = as_decimal(row.get("above_max_fee_amount"))
-            day.max_amount = None if row.get("max_amount") is None else as_decimal(row["max_amount"])
-            day.max_fee = None if row.get("max_fee") is None else as_decimal(row["max_fee"])
+            day.above_max_fee_amount = diagnostic_money(day, row.get("above_max_fee_amount"))
+            day.max_amount = None if row.get("max_amount") is None else diagnostic_money(day, row["max_amount"])
+            day.max_fee = None if row.get("max_fee") is None else diagnostic_money(day, row["max_fee"])
     for row in (snapshot.get("ended_keys") or []) + (snapshot.get("baseline_ended_keys") or []):
         day = days.get(as_date(row["day"]))
         if day is not None:

@@ -34,7 +34,7 @@ COMPARED_KEYS = ("days", "baseline_days", "payments_daily", "payments_hourly", "
                  "payment_links", "possible_duplicates", "ended_subscriptions", "source_counts",
                  "paying_subscriptions_weekly", "baseline_payments_daily", "baseline_payments_hourly",
                  "baseline_ended_subscriptions", "payment_amounts", "ended_keys", "tariff_overlaps",
-                 "baseline_source_counts", "baseline_payment_amounts", "baseline_ended_keys")
+                 "baseline_source_counts", "baseline_payment_amounts", "baseline_ended_keys", "payment_key_conflicts")
 
 
 def _canonical(rows):
@@ -58,7 +58,8 @@ def get_history(path, start: date, end: date, refresh: bool = False) -> dict:
     first = max(HISTORY_START, start - timedelta(days=42))
     last = end - timedelta(days=1)
     cached = None if refresh else load_history(path)
-    if cached and cached["first_day"] <= first.isoformat() and cached["last_day"] >= last.isoformat():
+    if (cached and "payment_key_conflicts" in cached
+            and cached["first_day"] <= first.isoformat() and cached["last_day"] >= last.isoformat()):
         return cached
     history = collect_history(first, last)
     save_history(path, history)

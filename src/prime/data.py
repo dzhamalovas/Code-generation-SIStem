@@ -10,6 +10,7 @@ from prime.config import get_engine
 from prime.calendar_api import fetch_calendar
 from prime.external import fetch_usd_rate
 from prime.storage import save_snapshot
+from prime.market_context import comparison_window, grocery_sql, grocery_source_sql, query_params
 from prime.weather import fetch_weather
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,37 @@ def _schema(value: str) -> str:
 # одинаковый текст гарантирует, что нарезка истории совпадает со срезом.
 # lo и hi — имена параметров границ полуоткрытого интервала [lo, hi).
 
+def finite_sql(column: str) -> str:
+    """Предикат для внутренних имён колонок numeric, не для пользовательского ввода."""
+    return f"{column}::text NOT IN ('NaN', 'Infinity', '-Infinity')"
+
+
+def payments_daily_sql(s: str, lo: str, hi: str) -> str:
+    return f"""
+        SELECT (paid_at AT TIME ZONE 'UTC')::date AS day, status,
+               COUNT(*) AS payment_count, COUNT(DISTINCT payment_id) AS unique_ids,
+               COALESCE(SUM(amount) FILTER (WHERE {finite_sql('amount')}), 0) AS amount,
+               COUNT(*) FILTER (WHERE amount IS NULL OR amount <= 0 OR NOT ({finite_sql('amount')})) AS invalid_amounts
+        FROM {s}.payments WHERE paid_at >= :{lo} AND paid_at < :{hi}
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """
+
+
+def payment_key_conflicts_sql(s: str, lo: str, hi: str) -> str:
+    """Конфликтующие пары по датам, без выгрузки ID. Обе даты должны быть известны к D."""
+    return f"""
+        WITH loaded AS MATERIALIZED (
+            SELECT ctid AS row_id, payment_id, (paid_at AT TIME ZONE 'UTC')::date AS day
+            FROM {s}.payments WHERE paid_at >= :{lo} AND paid_at < :{hi}
+        )
+        SELECT p.day, q.day AS other_day, COUNT(*) AS conflicting_pairs
+        FROM loaded p JOIN loaded q ON p.payment_id = q.payment_id AND p.row_id <> q.row_id
+        GROUP BY 1, 2
+        UNION ALL
+        SELECT day, day, COUNT(*) FROM loaded WHERE payment_id IS NULL GROUP BY 1
+        ORDER BY 1, 2
+    """
+
 def possible_duplicates_sql(s: str) -> str:
     """Повторные успешные списания: та же подписка и сумма менее чем через 20 минут (С3)."""
     return f"""
@@ -44,7 +76,8 @@ def possible_duplicates_sql(s: str) -> str:
         )
         SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
                COUNT(*) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes') AS possible_duplicates,
-               COALESCE(SUM(amount) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes'), 0)
+               COALESCE(SUM(amount) FILTER (WHERE paid_at - previous_at < INTERVAL '20 minutes'
+                                           AND {finite_sql('amount')}), 0)
                    AS duplicate_amount
         FROM ranked WHERE paid_at >= :start GROUP BY 1 ORDER BY 1
     """
@@ -89,8 +122,8 @@ def payment_amounts_sql(s: str, lo: str, hi: str) -> str:
                      AND (f.fee_from IS NULL OR p.paid_at >= f.fee_from)
                      AND (f.fee_to IS NULL OR p.paid_at < f.fee_to))) AS non_tariff_amounts,
                COUNT(*) FILTER (WHERE p.amount > top.max_fee) AS above_max_fee,
-               COALESCE(SUM(p.amount) FILTER (WHERE p.amount > top.max_fee), 0) AS above_max_fee_amount,
-               MAX(p.amount) AS max_amount, MAX(top.max_fee) AS max_fee
+               COALESCE(SUM(p.amount) FILTER (WHERE p.amount > top.max_fee AND {finite_sql('p.amount')}), 0) AS above_max_fee_amount,
+               MAX(p.amount) FILTER (WHERE {finite_sql('p.amount')}) AS max_amount, MAX(top.max_fee) AS max_fee
         FROM {s}.payments p CROSS JOIN top
         WHERE p.status = 'success' AND p.paid_at >= :{lo} AND p.paid_at < :{hi}
         GROUP BY 1 ORDER BY 1
@@ -121,7 +154,7 @@ def tariff_overlaps_sql(s: str) -> str:
     """
 
 
-def collect_database(report_date: date, engine=None, schema: str = "prime") -> dict:
+def collect_database(report_date: date, engine=None, schema: str = "prime", *, market_week_end: date | None = None) -> dict:
     """Агрегаты за 14 полных дней до report_date; последний день не включён."""
     if not FIRST_REPORT_DATE <= report_date <= LAST_REPORT_DATE:
         raise ValueError("Для двух недель отчёта не хватает доступной истории")
@@ -130,17 +163,13 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
     end = datetime.combine(report_date, time.min, tzinfo=timezone.utc)
     middle = end - timedelta(days=7)
     s = _schema(schema)
+    market_periods = comparison_window(report_date, market_week_end)
+    market_available = date.fromisoformat(market_periods["previous"][0]) >= HISTORY_START
     own_engine = engine is None
     engine = engine or get_engine()
     queries = {
-        "payments_daily": f"""
-            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day, status,
-                   COUNT(*) AS payment_count, COUNT(DISTINCT payment_id) AS unique_ids,
-                   COALESCE(SUM(amount), 0) AS amount,
-                   COUNT(*) FILTER (WHERE amount IS NULL OR amount <= 0) AS invalid_amounts
-            FROM {s}.payments WHERE paid_at >= :start AND paid_at < :end
-            GROUP BY 1, 2 ORDER BY 1, 2
-        """,
+        "payments_daily": payments_daily_sql(s, "start", "end"),
+        "payment_key_conflicts": payment_key_conflicts_sql(s, "key_start", "end"),
         "payments_hourly": f"""
             SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
                    EXTRACT(HOUR FROM paid_at AT TIME ZONE 'UTC')::int AS hour,
@@ -186,14 +215,7 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
         "tariff_overlaps": tariff_overlaps_sql(s),
         # База для порогов аналитики: те же агрегаты за 28 дней до окна отчёта.
         # Окно [baseline_start, start) целиком раньше D, данных из будущего нет.
-        "baseline_payments_daily": f"""
-            SELECT (paid_at AT TIME ZONE 'UTC')::date AS day, status,
-                   COUNT(*) AS payment_count, COUNT(DISTINCT payment_id) AS unique_ids,
-                   COALESCE(SUM(amount), 0) AS amount,
-                   COUNT(*) FILTER (WHERE amount IS NULL OR amount <= 0) AS invalid_amounts
-            FROM {s}.payments WHERE paid_at >= :baseline_start AND paid_at < :start
-            GROUP BY 1, 2 ORDER BY 1, 2
-        """,
+        "baseline_payments_daily": payments_daily_sql(s, "baseline_start", "start"),
         "baseline_payments_hourly": f"""
             SELECT (paid_at AT TIME ZONE 'UTC')::date AS day,
                    EXTRACT(HOUR FROM paid_at AT TIME ZONE 'UTC')::int AS hour,
@@ -218,7 +240,11 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
     baseline_day = max(HISTORY_START, start_day - timedelta(days=BASELINE_DAYS))
     baseline_start = datetime.combine(baseline_day, time.min, tzinfo=timezone.utc)
     params = {"start": start, "middle": middle, "end": end, "lookback": start - timedelta(minutes=20),
-              "baseline_start": baseline_start}
+              "baseline_start": baseline_start, "key_start": baseline_start}
+    if market_available:
+        queries["grocery_rows"] = grocery_sql(s)
+        queries["grocery_source_counts"] = grocery_source_sql(s)
+        params.update(query_params(market_periods))
     try:
         with engine.connect() as connection:
             # Один согласованный снимок на время чтения всех источников.
@@ -244,14 +270,18 @@ def collect_database(report_date: date, engine=None, schema: str = "prime") -> d
                       "external_history": "Историческая доступность версий погоды и календаря не подтверждена; только исследовательский контекст.",
                   })
     counts = {name: len(result[name]) for name in queries}
+    result["grocery_context"] = {"status": "ok" if market_available else "insufficient_history",
+                                 "periods": market_periods, "rows": result.pop("grocery_rows", []),
+                                 "source_counts": result.pop("grocery_source_counts", [])}
     logger.info("Загружены агрегаты за %s — %s; строки: %s", start_day,
                 report_date - timedelta(days=1), counts)
     return result
 
 
-def collect_snapshot(report_date: date, engine=None, schema="prime") -> dict:
+def collect_snapshot(report_date: date, engine=None, schema="prime", *, market_week_end: date | None = None) -> dict:
     """Получить срез из учебной базы и внешних источников."""
-    snapshot = collect_database(report_date, engine=engine, schema=schema)
+    options = {"market_week_end": market_week_end} if market_week_end is not None else {}
+    snapshot = collect_database(report_date, engine=engine, schema=schema, **options)
     start = report_date - timedelta(days=REPORT_WINDOW_DAYS)
     snapshot["external"] = fetch_usd_rate(report_date - timedelta(days=1))
     snapshot["weather"] = fetch_weather(start, report_date)

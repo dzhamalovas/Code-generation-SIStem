@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from prime.metrics import rub
+from prime.market_context import market_lines
 
 
 REPORT_METRICS = ("revenue", "success_payments", "avg_success_payment", "paying_subscriptions",
@@ -134,6 +135,10 @@ def format_report(result: dict) -> str:
             state = "новый" if alert["notify"] else "продолжается"
             lines.append(f"- {alert['title']} ({state}) — {alert['message']}")
 
+    context_lines = market_lines(result)
+    if context_lines:
+        lines.extend(["\nРынок и активность клиентов", *context_lines])
+
     sources = result["external_context"]
     cbr = sources["cbr"] or {}
     lines.append("\nВнешние источники")
@@ -156,6 +161,11 @@ def format_report(result: dict) -> str:
                          "в то время значение могло быть неизвестно или отличаться из-за пересмотра.")
     else:
         lines.append("- СберИндекс — нет данных за подходящий период.")
+    if sber.get("refresh_status") == "unavailable":
+        if sber["status"] in ("ok", "retrospective"):
+            lines.append("  Не удалось обновить СберИндекс: используется сохранённая версия.")
+        else:
+            lines.append("  Не удалось обновить СберИндекс; подходящих сохранённых данных нет.")
 
     lines.append("\nДопущения и ограничения")
     lines.extend(f"- {text}" for text in result["limitations"])
