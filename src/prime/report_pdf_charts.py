@@ -7,6 +7,8 @@ from textwrap import fill
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties
+from matplotlib.text import Text
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 from reportlab.platypus import Image
 
@@ -36,7 +38,31 @@ def format_axis(axis) -> None:
     axis.yaxis.set_major_locator(MaxNLocator(nbins=3))
 
 
-def daily_chart(result: dict, width: float, height: float = 265) -> Image:
+def apply_theme(figure: Figure, theme: dict | None, font_path=None) -> None:
+    """Настроить тему конкретной фигуры, не изменяя глобальные rcParams."""
+    theme = theme or {}
+    if theme:
+        figure.set_facecolor(theme['background'])
+    font = FontProperties(fname=str(font_path)) if font_path else None
+    for axis in figure.axes:
+        if theme:
+            axis.set_facecolor(theme['background'])
+            axis.tick_params(colors=theme['muted'])
+            for spine in axis.spines.values():
+                spine.set_color(theme['grid'])
+            for line in axis.get_ygridlines():
+                line.set_color(theme['grid'])
+        texts = [*axis.findobj(Text), *axis.get_xticklabels(), *axis.get_yticklabels()]
+        for text in texts:
+            if font:
+                size = text.get_fontsize()
+                text.set_fontproperties(font)
+                text.set_fontsize(size)
+            if theme:
+                text.set_color(theme['ink'])
+
+
+def daily_chart(result: dict, width: float, height: float = 265, *, theme=None, font_path=None) -> Image:
     daily = {date.fromisoformat(row["day"]): row for row in result["daily_series"]}
     first = min(daily)
     days = [first + timedelta(days=index) for index in range((max(daily) - first).days + 1)]
@@ -52,11 +78,12 @@ def daily_chart(result: dict, width: float, height: float = 265) -> Image:
         ("Сумма успешных платежей, млн ₽", "Доля неуспешных платежей, %", "Завершённые подписки, шт."),
         (1 / 1_000_000, 100, 1),
         (2, 1, 0),
-        ("#12685f", "#3f6b9b", "#9d593c"),
+        (theme or {}).get('series', ("#12685f", "#3f6b9b", "#9d593c")),
     ):
         format_axis(axis)
         axis.set_title(label, loc="left", fontsize=9, fontweight="bold", color=INK, pad=4)
-        axis.axvspan((week_start - first).days - 0.5, len(days) - 0.5, color=WEEK, zorder=0)
+        axis.axvspan((week_start - first).days - 0.5, len(days) - 0.5,
+                    color=(theme or {}).get('week', WEEK), zorder=0)
         values = []
         for day in days:
             row = daily.get(day, {})
@@ -79,10 +106,11 @@ def daily_chart(result: dict, width: float, height: float = 265) -> Image:
     axes[-1].set_xticks([(day - first).days for day in tick_days],
                         [day.strftime("%d.%m") for day in tick_days])
     axes[-1].set_xlim(-0.5, len(days) - 0.5)
+    apply_theme(figure, theme, font_path)
     return chart_image(figure, width, height)
 
 
-def factor_chart(factor: dict, width: float, height: float = 196) -> Image:
+def factor_chart(factor: dict, width: float, height: float = 196, *, theme=None, font_path=None) -> Image:
     figure = Figure(figsize=(width / 72, height / 72), dpi=190)
     axis = figure.subplots()
     figure.subplots_adjust(left=0.13, right=0.98, top=0.93, bottom=0.22)
@@ -91,7 +119,9 @@ def factor_chart(factor: dict, width: float, height: float = 196) -> Image:
     axis.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1000:g}".replace(".", ",")))
     axis.axhline(0, color=MUTED, linewidth=0.75)
     points = waterfall_points(factor)
-    colors = {"increase": INCREASE, "decrease": DECREASE, "total": TOTAL}
+    colors = {"increase": (theme or {}).get('positive', INCREASE),
+              "decrease": (theme or {}).get('negative', DECREASE),
+              "total": (theme or {}).get('total', TOTAL)}
     for index, point in enumerate(points):
         start, end = float(point["start"]), float(point["end"])
         axis.bar(index, end - start, bottom=start, width=0.6, color=colors[point["kind"]])
@@ -104,4 +134,5 @@ def factor_chart(factor: dict, width: float, height: float = 196) -> Image:
     axis.set_xticks(range(len(points)),
                     [fill("Общее изменение" if point["kind"] == "total" else point["label"], 18)
                      for point in points])
+    apply_theme(figure, theme, font_path)
     return chart_image(figure, width, height)

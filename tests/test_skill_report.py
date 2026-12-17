@@ -1,0 +1,98 @@
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from datetime import date
+import io
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from matplotlib import get_data_path
+
+from analytics_fixtures import make_snapshot
+from prime.analysis import analyze, save_analysis
+from prime.report_pdf import Paragraph, register_fonts, REGULAR_FONT, BOLD_FONT
+from prime.report_fonts import ReportFonts
+from prime.skill_report import data_hash, main, validate_insights
+from prime.skill_report_pdf import format_skill_pdf
+
+
+def insights_for(result, pointer='/metrics/day/revenue/value'):
+    item = {'title': 'Наблюдение по показателю', 'text': 'Проверить изменение состава тарифов.',
+            'confidence': 'medium', 'evidence': [pointer]}
+    return {'report_date': result['report_date'], 'data_sha256': data_hash(result),
+            'summary': deepcopy(item), 'findings': [deepcopy(item)], 'actions': [deepcopy(item)]}
+
+
+class SkillReportTests(TestCase):
+    def setUp(self):
+        self.result, self.evaluations = analyze(make_snapshot(date(2026, 3, 2)))
+        # Проверки сборки изолированы от загрузки фирменных шрифтов по сети.
+        register_fonts()
+        fonts = ReportFonts(REGULAR_FONT, BOLD_FONT, Path(get_data_path()) / 'fonts/ttf/DejaVuSans.ttf')
+        self.enterContext(patch('prime.skill_report_pdf.register_sber_fonts', return_value=fonts))
+
+    def test_rejects_wrong_date_stale_analysis_and_invented_facts(self):
+        cases = [('report_date', '2026-03-03'), ('data_sha256', 'old-version')]
+        for key, value in cases:
+            with self.subTest(key=key):
+                insights = insights_for(self.result)
+                insights[key] = value
+                with self.assertRaises(ValueError):
+                    validate_insights(self.result, insights)
+        for pointer in ('/metrics/day/not_real/value', '/metrics/day/revenue/observed', '/metrics/day'):
+            with self.subTest(pointer=pointer), self.assertRaises(ValueError):
+                validate_insights(self.result, insights_for(self.result, pointer))
+
+    def test_old_insights_cannot_be_reused_after_data_changes(self):
+        insights = insights_for(self.result)
+        self.result['metrics']['day']['revenue']['value'] = '1.00'
+        with self.assertRaisesRegex(ValueError, 'другой версии'):
+            validate_insights(self.result, insights)
+
+    def test_unreliable_day_cannot_be_presented_as_business_growth(self):
+        result, _ = analyze(make_snapshot(date(2026, 8, 31)))
+        self.assertIsNone(result['metrics']['day']['revenue']['value'])
+        with self.assertRaises(ValueError):
+            validate_insights(result, insights_for(result))
+        # Вместо недостоверного денежного показателя можно сослаться на проверку.
+        checks_pointer = '/checks/0/status'
+        validate_insights(result, insights_for(result, checks_pointer))
+
+    def test_export_and_render_reuses_saved_analysis_without_network(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage, bundle, insights, output = [root / name for name in
+                                                 ('data.sqlite3', 'data.json', 'insights.json', 'report.pdf')]
+            with sqlite3.connect(storage) as conn:
+                save_analysis(conn, self.result, self.evaluations)
+            with redirect_stdout(io.StringIO()):
+                main(['export', '--date', self.result['report_date'], '--storage', str(storage), '--output', str(bundle)])
+            exported = json.loads(bundle.read_text())
+            self.assertEqual(exported['result'], json.loads(json.dumps(self.result)))
+            insights.write_text(json.dumps(insights_for(self.result), ensure_ascii=False))
+            with redirect_stdout(io.StringIO()):
+                main(['render', '--data', str(bundle), '--insights', str(insights), '--output', str(output)])
+            self.assertTrue(output.read_bytes().startswith(b'%PDF-'))
+            # Ошибка в новых выводах не должна затереть уже полученный документ.
+            previous = output.read_bytes()
+            insights.write_text(json.dumps(insights_for(self.result, '/invented/fact')))
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(['render', '--data', str(bundle), '--insights', str(insights), '--output', str(output)])
+            self.assertEqual(output.read_bytes(), previous)
+
+    def test_pdf_uses_real_fact_values_and_discloses_retrospective_cache(self):
+        self.result['metrics']['day']['revenue']['value'] = '1234567.89'
+        self.result['external_context']['sberindex'] = {
+            'status': 'retrospective', 'refresh_status': 'unavailable', 'week_end': '2026-03-01',
+            'change_yoy_percent': '3.58338292', 'observed_at': '2026-12-17T16:00:00+00:00',
+        }
+        with patch('prime.skill_report_pdf.Paragraph', wraps=Paragraph) as paragraphs:
+            pdf = format_skill_pdf(self.result, insights_for(self.result))
+        displayed = '\n'.join(call.args[0] for call in paragraphs.call_args_list)
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        self.assertIn('1 234 567,89', displayed)
+        self.assertIn('после даты отчёта', displayed)
+        self.assertIn('Обновление СберИндекса не удалось', displayed)
+        self.assertIn('Выводы подготовлены ИИ', displayed)

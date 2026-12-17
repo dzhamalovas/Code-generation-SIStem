@@ -19,6 +19,7 @@ from prime.analysis import read_analysis
 from prime.cli import main, replay
 from prime.data import collect_database
 from prime.reporting import format_report
+from prime.sberindex import SberIndexError
 from prime.telegram_format import format_telegram_alert
 from prime.storage import read_snapshot
 
@@ -40,6 +41,9 @@ class CommandTests(TestCase):
         }))
         self.weather = self.enterContext(patch("prime.data.fetch_weather", return_value={"status": "ok"}))
         self.calendar = self.enterContext(patch("prime.data.fetch_calendar", return_value={"status": "ok"}))
+        self.sber = self.enterContext(patch("prime.sberindex.download_weekly", return_value=(
+            'date;category;value\n2026-03-01;Продовольственные товары;3.58338292\n'.encode()
+        )))
 
     @staticmethod
     def snapshot(day, **kwargs):
@@ -88,6 +92,37 @@ class CommandTests(TestCase):
         for table in ("snapshots", "analysis_results"):
             self.assertEqual(self.query(f"SELECT report_date FROM {table}"), [(str(day),)])
         self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name = 'replay_progress'"), [])
+
+    def test_sber_refresh_failure_uses_cache_and_warns_in_both_formats(self):
+        from prime.telegram_format import format_telegram_report
+
+        self.assertEqual(self.command("report", "--date", "2026-03-02")[0], 0)
+        self.sber.side_effect = SberIndexError("HTTP 403")
+        with self.assertLogs("prime.sberindex", level="WARNING") as logs:
+            code, output, error = self.command("report", "--date", "2026-03-02")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("HTTP 403", logs.output[0])
+        result = read_analysis(self.storage, date(2026, 3, 2))
+        for text in (output, format_telegram_report(result)):
+            self.assertIn("+3,58", text)
+            self.assertIn("используется сохранённая версия", text)
+            self.assertIn("пересмотр", text)
+        self.assertEqual(result["external_context"]["sberindex"]["refresh_status"], "unavailable")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM sber_vintages"), [(1,)])
+
+    def test_sber_failure_without_cache_does_not_stop_report(self):
+        self.sber.side_effect = SberIndexError("HTTP 403")
+        with self.assertLogs("prime.sberindex", level="WARNING"):
+            code, output, error = self.command("report", "--date", "2026-03-02")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("подходящих сохранённых данных нет", output)
+        self.assertIsNotNone(read_analysis(self.storage, date(2026, 3, 2))["metrics"]["day"]["revenue"]["value"])
+
+    def test_backfill_downloads_sber_once_for_entire_period(self):
+        code, _, error = self.command("backfill", "--start", "2026-03-02", "--end", "2026-03-04")
+        self.assertEqual((code, error), (0, ""))
+        self.sber.assert_called_once()
+        self.assertEqual(self.query("SELECT COUNT(*) FROM analysis_results"), [(3,)])
 
     def test_file_report_marks_incomplete_data_and_each_unavailable_source(self):
         target = self.storage.parent.parent / "reports" / "2026-08-31.txt"

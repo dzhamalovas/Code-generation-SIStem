@@ -5,6 +5,7 @@ description = "Система мониторинга подписки ПРАЙМ
 requires-python = ">=3.12"
 dependencies = [
     "altair>=5.5",
+    "fonttools[woff]>=4.60",
     "ipykernel>=7.0",
     "jupyterlab>=4.4",
     "matplotlib>=3.10",

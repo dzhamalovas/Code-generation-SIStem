@@ -212,6 +212,8 @@ def format_pdf(result: dict) -> bytes:
                                 "или отличаться из-за пересмотра.")
     else:
         source_lines.append("СберИндекс · нет данных за подходящий период.")
+    if sber.get("refresh_status") == "unavailable":
+        source_lines.append("Не удалось обновить СберИндекс. Использованы сохранённые данные, если они есть.")
     section("Внешние источники", source_lines)
 
     def footer(canvas, doc) -> None:

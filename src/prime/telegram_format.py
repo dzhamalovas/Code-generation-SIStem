@@ -110,6 +110,11 @@ def format_telegram_report(result: dict) -> str:
                          "значение тогда могло быть неизвестно или отличаться из-за пересмотра.")
     else:
         lines.extend(("", "СберИндекс: нет данных за подходящий период."))
+    if sber.get("refresh_status") == "unavailable":
+        if sber["status"] in ("ok", "retrospective"):
+            lines.append("Не удалось обновить СберИндекс: используется сохранённая версия.")
+        else:
+            lines.append("Не удалось обновить СберИндекс; подходящих сохранённых данных нет.")
     return "\n".join(lines)
 
 

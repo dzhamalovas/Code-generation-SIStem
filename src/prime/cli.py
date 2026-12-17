@@ -16,7 +16,7 @@ from prime.config import DatabaseConfigError
 from prime.data import FIRST_REPORT_DATE, LAST_REPORT_DATE, collect_snapshot
 from prime.report_pdf import format_pdf
 from prime.reporting import format_report, write_report
-from prime.sberindex import SberIndexError, download_weekly, report_context, store_vintage
+from prime.sberindex import SberIndexError, download_weekly, refresh_weekly, report_context, store_vintage
 from prime.storage import read_snapshot_from, write_snapshot
 from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report, deliver_report_pdf
 from prime.telegram_format import format_telegram_alert, format_telegram_report
@@ -39,11 +39,12 @@ def report_date(value: str) -> date:
     return parsed
 
 
-def process_date(conn: sqlite3.Connection, day: date, schema: str) -> dict:
+def process_date(conn: sqlite3.Connection, day: date, schema: str, sber_refresh: dict | None = None) -> dict:
     """Загрузить срез и записать аналитику внутри уже начатой транзакции."""
     logger.info("Начата обработка отчёта за %s", day)
     snapshot = collect_snapshot(day, schema=schema)
     snapshot["sberindex"] = report_context(conn, day)
+    snapshot["sberindex"].update(sber_refresh or {})
     write_snapshot(conn, day, snapshot)
     # Аналитика читает тот же JSON-формат, который использует отдельный модуль analysis.
     snapshot = read_snapshot_from(conn, day)
@@ -58,9 +59,10 @@ def log_saved(result: dict) -> None:
         status = check["status"]
         checks[status] = checks.get(status, 0) + 1
     sources = result["external_context"]
-    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. ЦБ %s, погода %s, календарь %s",
+    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. ЦБ %s, погода %s, календарь %s, СберИндекс %s",
                 result["report_date"], result["data_status"], checks, len(result["alerts_to_send"]),
-                (sources["cbr"] or {}).get("status"), sources["weather_status"], sources["calendar_status"])
+                (sources["cbr"] or {}).get("status"), sources["weather_status"], sources["calendar_status"],
+                sources.get("sberindex"))
 
 
 def save_replay_progress(conn: sqlite3.Connection, day: date) -> None:
@@ -68,7 +70,7 @@ def save_replay_progress(conn: sqlite3.Connection, day: date) -> None:
                  "ON CONFLICT(id) DO UPDATE SET last_completed = excluded.last_completed", (day.isoformat(),))
 
 
-def replay(conn: sqlite3.Connection, schema: str) -> dict | None:
+def replay(conn: sqlite3.Connection, schema: str, sber_refresh: dict | None = None) -> dict | None:
     with conn:
         # Выбор даты и запись прогресса держат одну блокировку записи SQLite.
         conn.execute("BEGIN IMMEDIATE")
@@ -85,17 +87,17 @@ def replay(conn: sqlite3.Connection, schema: str) -> dict | None:
         if day > LAST_REPORT_DATE:
             logger.info("История закончилась после отчёта за %s", LAST_REPORT_DATE)
             return None
-        result = process_date(conn, day, schema)
+        result = process_date(conn, day, schema, sber_refresh)
         save_replay_progress(conn, day)
     log_saved(result)
     logger.info("Прогресс replay сохранён за %s", day)
     return result
 
 
-def run_date(conn: sqlite3.Connection, day: date, schema: str) -> dict:
+def run_date(conn: sqlite3.Connection, day: date, schema: str, sber_refresh: dict | None = None) -> dict:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        result = process_date(conn, day, schema)
+        result = process_date(conn, day, schema, sber_refresh)
     log_saved(result)
     return result
 
@@ -191,15 +193,19 @@ def main(argv: list[str] | None = None) -> int:
         telegram = TelegramSettings.from_env() if getattr(args, "telegram", False) else None
         args.storage.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(args.storage)) as conn:
+            # Одна загрузка на команду, в том числе на весь период backfill.
+            # Кэш внешнего источника сохраняется отдельно от транзакции отчёта.
+            with conn:
+                sber_refresh = refresh_weekly(conn)
             if args.command == "backfill":
                 for offset in range((args.end - args.start).days + 1):
-                    run_date(conn, args.start + timedelta(days=offset), args.schema)
+                    run_date(conn, args.start + timedelta(days=offset), args.schema, sber_refresh)
                 print(f"Пересчёт завершён. Отчёты за {args.start} — {args.end} сохранены в SQLite.")
                 return 0
             if args.command == "report":
-                result = run_date(conn, args.date, args.schema)
+                result = run_date(conn, args.date, args.schema, sber_refresh)
             else:
-                result = replay(conn, args.schema)
+                result = replay(conn, args.schema, sber_refresh)
 
             if result is None:
                 print(f"История закончилась. Последняя доступная дата отчёта — {LAST_REPORT_DATE}.")
