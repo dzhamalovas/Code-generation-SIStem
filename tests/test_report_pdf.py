@@ -7,6 +7,8 @@ from analytics_fixtures import make_snapshot
 from prime.analysis import analyze
 from prime.report_pdf import Paragraph, format_pdf, overview
 from prime.report_pdf_charts import daily_chart
+from prime.reporting import format_report
+from prime.telegram_format import format_telegram_report
 
 
 class PdfReportTests(TestCase):
@@ -46,3 +48,14 @@ class PdfReportTests(TestCase):
         self.assertIn("+3,58", displayed)
         self.assertIn("2026-12-12", displayed)
         self.assertIn("после даты отчёта", displayed)
+
+    def test_legacy_currency_is_absent_from_text_telegram_and_pdf(self):
+        result, _ = analyze(make_snapshot(date(2026, 6, 10)))
+        result["external_context"]["cbr"] = {"status": "ok", "rub_per_usd": "987.65"}
+        with patch("prime.report_pdf.Paragraph", wraps=Paragraph) as paragraph:
+            format_pdf(result)
+        pdf_text = "\n".join(call.args[0] for call in paragraph.call_args_list)
+        for text in (format_report(result), format_telegram_report(result), pdf_text):
+            self.assertNotIn("Банк России", text)
+            self.assertNotIn("ЦБ", text)
+        self.assertIn("Open-Meteo — данные получены", pdf_text)

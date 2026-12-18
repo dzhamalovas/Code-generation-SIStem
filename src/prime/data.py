@@ -8,7 +8,6 @@ from sqlalchemy import text
 
 from prime.config import get_engine
 from prime.calendar_api import fetch_calendar
-from prime.external import fetch_usd_rate
 from prime.storage import save_snapshot
 from prime.market_context import comparison_window, grocery_sql, grocery_source_sql, query_params
 from prime.weather import fetch_weather
@@ -283,7 +282,6 @@ def collect_snapshot(report_date: date, engine=None, schema="prime", *, market_w
     options = {"market_week_end": market_week_end} if market_week_end is not None else {}
     snapshot = collect_database(report_date, engine=engine, schema=schema, **options)
     start = report_date - timedelta(days=REPORT_WINDOW_DAYS)
-    snapshot["external"] = fetch_usd_rate(report_date - timedelta(days=1))
     snapshot["weather"] = fetch_weather(start, report_date)
     snapshot["calendar"] = fetch_calendar(start, report_date)
     return snapshot
@@ -293,6 +291,6 @@ def load_snapshot(report_date: date, path="data/prime.sqlite3", engine=None, sch
     """Загрузить и атомарно сохранить срез; сбой внешнего API не блокирует данные ПРАЙМ."""
     snapshot = collect_snapshot(report_date, engine=engine, schema=schema)
     save_snapshot(path, report_date, snapshot)
-    logger.info("Срез отчёта за %s сохранён; ЦБ: %s; Open-Meteo: %s; календарь: %s", report_date,
-                snapshot["external"]["status"], snapshot["weather"]["status"], snapshot["calendar"]["status"])
+    logger.info("Срез отчёта за %s сохранён. Open-Meteo %s, календарь %s", report_date,
+                snapshot["weather"]["status"], snapshot["calendar"]["status"])
     return snapshot

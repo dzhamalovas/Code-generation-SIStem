@@ -81,6 +81,25 @@ class DashboardTests(TestCase):
         self.assertIn("Ошибка", set(checks["Статус"]))
         self.assertLessEqual(set(checks["Статус"]), {"Предупреждение", "Ошибка"})
 
+    def test_old_quality_check_is_shown_without_currency_or_false_warning(self):
+        with closing(sqlite3.connect(self.storage)) as conn:
+            result, evaluations = analyze(make_snapshot(date(2026, 6, 10)), conn=conn)
+            result["external_context"]["cbr"] = {"status": "unavailable"}
+            result["data_status"] = "warning"
+            external = next(check for check in result["checks"] if check["check_id"] == "external_sources")
+            external.update(status="warn", message="ЦБ: unavailable; Open-Meteo: ok; календарь: ok")
+            save_analysis(conn, result, evaluations)
+        previous = self.storage.read_bytes()
+
+        app = AppTest.from_file(APP, default_timeout=15).run()
+        self.assertFalse(app.exception)
+        checks = next(frame.value for frame in app.dataframe if "Проверка" in frame.value)
+        weather = checks[checks["Проверка"] == "Погода и производственный календарь"].iloc[0]
+        self.assertNotIn("ЦБ", weather["Результат"])
+        self.assertIn("Open-Meteo", weather["Результат"])
+        self.assertEqual(weather["Статус"], "Пройдена")
+        self.assertEqual(self.storage.read_bytes(), previous)
+
     def test_all_sections_and_filters_work_using_only_saved_results(self):
         normal, anomaly, incomplete = date(2026, 6, 10), date(2026, 8, 23), date(2026, 8, 31)
         self.save_reports(normal, anomaly, incomplete)

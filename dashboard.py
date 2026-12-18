@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from prime.charts import DECREASE, INCREASE, TOTAL, waterfall_points
+from prime.quality import report_view
 from prime.reporting import number, show_value
 
 
@@ -34,7 +35,7 @@ def load_saved_reports(storage: Path) -> dict[date, dict]:
         if not has_results:
             return {}
         rows = conn.execute("SELECT report_date, payload FROM analysis_results ORDER BY report_date")
-        return {date.fromisoformat(day): json.loads(payload) for day, payload in rows}
+        return {date.fromisoformat(day): report_view(json.loads(payload)) for day, payload in rows}
 
 
 def saved_metric_entries(reports: dict[date, dict], period: str, metric: str) -> dict[date, tuple[date, dict]]:

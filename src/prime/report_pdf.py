@@ -18,7 +18,7 @@ from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, 
 
 from prime.report_pdf_charts import daily_chart, factor_chart
 from prime.market_context import market_lines
-from prime.reporting import (REPORT_METRICS, data_issues, external_sources, number, report_summary,
+from prime.reporting import (REPORT_METRICS, data_issues, external_source_lines, number, report_summary,
                              sber_percent, show_change, show_value)
 
 
@@ -193,15 +193,7 @@ def format_pdf(result: dict) -> bytes:
     if anomalies:
         section("Бизнес-аномалии", anomalies)
 
-    cbr, unavailable = external_sources(result)
-    source_lines = []
-    if cbr.get("status") == "ok":
-        rate_date = cbr.get("rate_date")
-        suffix = f" · {rate_date}" if rate_date else ""
-        rate = str(cbr["rub_per_usd"]).replace(".", ",")
-        source_lines.append(f"Курс ЦБ · {rate} ₽ за 1 USD{suffix}")
-    if unavailable:
-        source_lines.append("Нет данных · " + ", ".join(unavailable) + ".")
+    source_lines = external_source_lines(result)
     sber = result["external_context"].get("sberindex") or {"status": "missing"}
     if sber["status"] in ("ok", "retrospective"):
         change = sber_percent(sber["change_yoy_percent"])

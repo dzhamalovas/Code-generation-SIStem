@@ -13,7 +13,8 @@ from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, 
 from prime.report_pdf import metric_rows
 from prime.report_fonts import register_sber_fonts
 from prime.report_pdf_charts import daily_chart, factor_chart
-from prime.reporting import number, sber_percent
+from prime.quality import report_view
+from prime.reporting import external_source_lines, number, sber_percent
 from prime.skill_report import resolve, validate_insights
 from prime.market_context import TITLES, display, market_lines, market_rows
 
@@ -66,6 +67,7 @@ def evidence_label(result, pointer):
 
 def format_skill_pdf(result: dict, insights: dict) -> bytes:
     validate_insights(result, insights)
+    result = report_view(result)
     fonts = register_sber_fonts()
     REGULAR_FONT, BOLD_FONT = fonts.text, fonts.display
     output = BytesIO()
@@ -215,9 +217,7 @@ def format_skill_pdf(result: dict, insights: dict) -> bytes:
         story.append(p('СберИндекс: нет данных за подходящий период.', 'small'))
     if sber.get('refresh_status') == 'unavailable':
         story.append(p('Обновление СберИндекса не удалось. Показаны сохранённые данные, если они есть.', 'small'))
-    cbr = sources.get('cbr') or {}
-    cbr_text = f"{cbr.get('rub_per_usd')} ₽ за USD на {cbr.get('rate_date')}" if cbr.get('status') == 'ok' else 'нет данных'
-    story.append(p(f"ЦБ: {cbr_text}. Погода: {sources['weather_status']}. Календарь: {sources['calendar_status']}.", 'small'))
+    story.extend(p(line, "small") for line in external_source_lines(result))
 
     story.extend([Spacer(1, 13), p('Факты, на которые ссылается ИИ', 'h')])
     for i, pointer in enumerate(references, 1):

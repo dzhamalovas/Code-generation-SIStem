@@ -8,7 +8,6 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
 
 from prime.data import collect_database, load_snapshot
 from prime.external import fetch_usd_rate
@@ -117,17 +116,18 @@ class DataTests(unittest.TestCase):
         self.assertEqual(result['rate_date'], date(2026, 8, 22))
         self.assertEqual(result['rub_per_usd'], Decimal('90.025'))
 
-    def test_external_retry_and_failure_does_not_prevent_storage(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch('prime.external.urlopen', side_effect=URLError('failure')) as request, \
-             patch('prime.external.time.sleep'), \
-             patch('prime.data.fetch_weather', return_value={'status': 'unavailable'}), \
-             patch('prime.data.fetch_calendar', return_value={'status': 'ok'}):
+    def test_weather_failure_does_not_prevent_storage_or_query_exchange_rate(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch('prime.external.urlopen') as rate_request,
+            patch('prime.data.fetch_weather', return_value={'status': 'unavailable'}),
+            patch('prime.data.fetch_calendar', return_value={'status': 'ok'}),
+        ):
             path = Path(directory) / 'data.sqlite3'
             result = load_snapshot(date(2026, 8, 24), path, engine=FakeEngine())
-            self.assertEqual(request.call_count, 3)
-            self.assertEqual(result['external']['status'], 'unavailable')
-            self.assertEqual(read_snapshot(path, date(2026, 8, 24))['external']['status'], 'unavailable')
+            rate_request.assert_not_called()
+            self.assertNotIn('external', result)
+            self.assertEqual(read_snapshot(path, date(2026, 8, 24))['weather']['status'], 'unavailable')
 
     def test_future_external_rate_rejected(self):
         xml = b'<ValCurs Date="24.08.2026"><Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>90,00</Value></Valute></ValCurs>'

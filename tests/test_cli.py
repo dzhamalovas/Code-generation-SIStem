@@ -1,7 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date
-from decimal import Decimal
 from email import policy
 from email.parser import BytesParser
 import io
@@ -36,9 +35,6 @@ class CommandTests(TestCase):
             "PRIME_REPLAY_START_DATE": "2026-08-29", "PRIME_SCHEMA": "training",
         }))
         self.database = self.enterContext(patch("prime.data.collect_database", side_effect=self.snapshot))
-        self.cbr = self.enterContext(patch("prime.data.fetch_usd_rate", side_effect=lambda day: {
-            "status": "ok", "rate_date": day, "rub_per_usd": Decimal("90.1"),
-        }))
         self.weather = self.enterContext(patch("prime.data.fetch_weather", return_value={"status": "ok"}))
         self.calendar = self.enterContext(patch("prime.data.fetch_calendar", return_value={"status": "ok"}))
         self.sber = self.enterContext(patch("prime.sberindex.download_weekly", return_value=(
@@ -79,13 +75,13 @@ class CommandTests(TestCase):
         code, output, error = self.command("report", "--date", str(day))
         self.assertEqual((code, error), (0, ""))
         self.database.assert_called_once_with(day, engine=None, schema="training")
-        self.cbr.assert_called_once_with(date(2026, 6, 9))
+        self.weather.assert_called_once_with(date(2026, 5, 27), day)
         self.assertIn("День — 2026-06-09 UTC", output)
         self.assertIn("Неделя — [2026-06-03, 2026-06-10) UTC", output)
         self.assertIn("Факторный анализ", output)
         self.assertIn("история изменений не подтверждена", output)
         self.assertIn("п. п.", output)
-        self.assertEqual(read_snapshot(self.storage, day)["external"]["rub_per_usd"], "90.1")
+        self.assertNotIn("external", read_snapshot(self.storage, day))
         self.assertEqual(read_analysis(self.storage, day)["data_status"], "ok")
 
         self.assertEqual(self.command("report", "--date", str(day)), (0, output, ""))
@@ -141,8 +137,6 @@ class CommandTests(TestCase):
 
     def test_file_report_marks_incomplete_data_and_each_unavailable_source(self):
         target = self.storage.parent.parent / "reports" / "2026-08-31.txt"
-        self.cbr.side_effect = None
-        self.cbr.return_value = {"status": "unavailable"}
         self.weather.return_value = {"status": "unavailable"}
         self.calendar.return_value = {"status": "unavailable"}
         code, output, error = self.command("report", "--date", "2026-08-31", "--output", str(target))
@@ -151,7 +145,7 @@ class CommandTests(TestCase):
         report = target.read_text(encoding="utf-8")
         self.assertIn("Сумма успешных платежей, ₽ — день данные недостоверны, изменение н/д", report)
         self.assertIn("Факторный анализ недоступен", report)
-        for source in ("Банк России", "Open-Meteo", "Производственный календарь"):
+        for source in ("Open-Meteo", "Производственный календарь"):
             self.assertIn(f"{source} — данные недоступны", report)
         result = read_analysis(self.storage, date(2026, 8, 31))
         self.assertIsNone(result["metrics"]["day"]["revenue"]["value"])
@@ -287,6 +281,7 @@ class CommandTests(TestCase):
         self.assertIn("Итог · Бизнес-аномалий не выявлено", telegram)
         self.assertIn("Внешний контекст неполный", telegram)
         self.assertIn("Недоступно — Open-Meteo", telegram)
+        self.assertNotIn("ЦБ", telegram)
         day_and_week, factors = telegram.split("<b>Вклад в изменение за неделю</b>")
         day, week = day_and_week.split("<b>Неделя ·")
         expected_labels = [
@@ -423,6 +418,35 @@ class CommandTests(TestCase):
         self.assertIn("<b>ПРАЙМ · Аномалия &lt;партнёра&gt;</b>", report)
         self.assertIn("<code>A&amp;B &lt;test&gt;</code>", report)
 
+
+    def test_replay_calculates_once_and_continues_if_one_subscriber_cannot_receive(self):
+        from prime.bot_members import Members
+        from prime.telegram import TelegramError
+
+        self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",
+                        PRIME_TELEGRAM_BOT_TOKEN="123:fake-token", PRIME_TELEGRAM_CHAT_ID="")
+        self.storage.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.storage)) as conn:
+            members = Members(conn)
+            for user in (10, 20, 30):
+                members.register(user, user, "Участник", "", is_admin=False)
+                members.apply(user, "Участник команды")
+            for user in (10, 20):
+                members.decide(user, approve=True)
+                members.set_subscription(user, True)
+
+        def send(conn, settings, result, pdf):
+            if settings.chat_id == 10:
+                raise TelegramError("Чат недоступен")
+
+        with patch("prime.cli.send_telegram", side_effect=send) as delivery:
+            code, _, error = self.command("replay", "--telegram")
+        self.assertEqual(code, 1)
+        self.assertIn("Чат 10", error)
+        self.database.assert_called_once()
+        self.assertEqual([call.args[1].chat_id for call in delivery.call_args_list], [10, 20])
+        self.assertIs(delivery.call_args_list[0].args[3], delivery.call_args_list[1].args[3])
+        self.assertEqual(self.query("SELECT last_completed FROM replay_progress"), [("2026-06-10",)])
 
     def test_replay_does_not_repeat_existing_delivery_and_sends_next_date(self):
         self.env.update(PRIME_REPLAY_START_DATE="2026-06-10",

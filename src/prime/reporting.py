@@ -6,6 +6,7 @@ from tempfile import NamedTemporaryFile
 
 from prime.metrics import rub
 from prime.market_context import market_lines
+from prime.quality import EXTERNAL_SOURCE_NAMES, EXTERNAL_STATUS_LABELS
 
 
 REPORT_METRICS = ("revenue", "success_payments", "avg_success_payment", "paying_subscriptions",
@@ -49,15 +50,14 @@ def data_issues(result: dict) -> list[dict]:
             if check["check_id"] != "external_sources" and check["status"] in ("warn", "fail")]
 
 
-def external_sources(result: dict) -> tuple[dict, list[str]]:
+def external_sources(result: dict) -> dict[str, str | None]:
     sources = result["external_context"]
-    cbr = sources["cbr"] or {}
-    unavailable = [label for label, status in (
-        ("курс ЦБ", cbr.get("status")),
-        ("Open-Meteo", sources["weather_status"]),
-        ("производственный календарь", sources["calendar_status"]),
-    ) if status != "ok"]
-    return cbr, unavailable
+    return {label: sources.get(f"{key}_status") for key, label in EXTERNAL_SOURCE_NAMES.items()}
+
+
+def external_source_lines(result: dict) -> list[str]:
+    return [f"{label} — {EXTERNAL_STATUS_LABELS.get(status, 'данные недоступны')}."
+            for label, status in external_sources(result).items()]
 
 
 def alert_action(alert: dict, *, include_channel: bool = False) -> str:
@@ -93,7 +93,7 @@ def report_summary(result: dict) -> tuple[str, str]:
         return "Есть предупреждения по данным", f"Что проверить — {issues[0]['title'].lower()}."
     if any(not alert["evaluable"] for alert in business) or not business:
         return "Оценка аномалий ограничена", "Часть бизнес-правил не удалось проверить. Проверьте полноту истории."
-    if external_sources(result)[1]:
+    if any(status != "ok" for status in external_sources(result).values()):
         return "Бизнес-аномалий не выявлено", "Внешний контекст неполный."
     return "Бизнес-аномалий не выявлено", "Проверки качества данных прошли."
 
@@ -140,17 +140,8 @@ def format_report(result: dict) -> str:
         lines.extend(["\nРынок и активность клиентов", *context_lines])
 
     sources = result["external_context"]
-    cbr = sources["cbr"] or {}
     lines.append("\nВнешние источники")
-    if cbr.get("status") == "ok":
-        rate_date = cbr.get("rate_date")
-        date_text = f" по курсу на {rate_date}" if rate_date else ""
-        lines.append(f"- Банк России — {cbr['rub_per_usd']} ₽ за 1 USD{date_text}.")
-    else:
-        lines.append("- Банк России — данные недоступны.")
-    for label, key in (("Open-Meteo", "weather_status"), ("Производственный календарь", "calendar_status")):
-        status = "данные получены" if sources[key] == "ok" else "данные недоступны"
-        lines.append(f"- {label} — {status}.")
+    lines.extend(f"- {line}" for line in external_source_lines(result))
     sber = sources.get("sberindex") or {"status": "missing"}
     if sber["status"] in ("ok", "retrospective"):
         lines.append(f"- СберИндекс: продовольствие, неделя до {sber['week_end']} — "

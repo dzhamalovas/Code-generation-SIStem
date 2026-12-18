@@ -27,7 +27,7 @@ def main():
         logging.error("Загрузка не выполнена: %s", type(exc).__name__)
         parser.exit(1, f"Загрузка не выполнена: {type(exc).__name__}. См. logs/data.log.\n")
     print(f"Данные отчёта за {args.date} сохранены в {args.storage}; "
-          f"ЦБ: {result['external']['status']}; Open-Meteo: {result['weather']['status']}; "
+          f"Open-Meteo: {result['weather']['status']}; "
           f"календарь: {result['calendar']['status']}.")
 
 

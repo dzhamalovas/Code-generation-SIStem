@@ -93,12 +93,7 @@ def format_telegram_report(result: dict) -> str:
     if checks:
         lines.extend(("", "⚠️ Качество данных — " + ", ".join(checks) + "."))
 
-    cbr, unavailable = external_sources(result)
-    if cbr.get("status") == "ok":
-        rate = escape(str(cbr["rub_per_usd"]).replace(".", ","))
-        rate_date = cbr.get("rate_date")
-        suffix = f" ({short_date(date.fromisoformat(rate_date))})" if rate_date and rate_date != result["target_day"] else ""
-        lines.extend(("", f"Курс ЦБ — {rate} ₽ за доллар{suffix}."))
+    unavailable = [label for label, status in external_sources(result).items() if status != "ok"]
     if unavailable:
         lines.extend(("", "⚠️ Недоступно — " + ", ".join(unavailable) + "."))
     sber = result["external_context"].get("sberindex") or {"status": "missing"}

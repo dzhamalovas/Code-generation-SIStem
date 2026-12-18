@@ -202,8 +202,14 @@ class QualityChecksTests(unittest.TestCase):
         snapshot = make_snapshot(date(2026, 6, 10))
         snapshot["external"] = {"status": "unavailable"}
         result = analyze(snapshot)[0]
+        self.assertNotIn("cbr", result["external_context"])
+        self.assertEqual(checks_by_id(result)["external_sources"]["status"], "pass")
+
+        snapshot["weather"] = {"status": "unavailable"}
+        result = analyze(snapshot)[0]
         self.assertEqual(checks_by_id(result)["external_sources"]["status"], "warn")
         self.assertIsNotNone(result["metrics"]["day"]["revenue"]["value"])
+        self.assertEqual(result["alerts_to_send"], [])
 
     def test_every_check_has_action(self):
         result = run("2026-06-10")

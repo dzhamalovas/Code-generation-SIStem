@@ -34,7 +34,7 @@ from prime.daydata import build_window
 from prime.factors import weekly_factor_analysis
 from prime.market_context import analyze_market
 from prime.metrics import METRIC_TITLES, period_metrics, period_raw, rub
-from prime.quality import FAIL, WARN, run_checks
+from prime.quality import FAIL, WARN, report_view, run_checks
 from prime.storage import read_snapshot
 from prime.thresholds import AnalyticsConfig
 
@@ -141,7 +141,6 @@ def analyze(snapshot: dict, cfg: AnalyticsConfig | None = None, conn: sqlite3.Co
         "alerts_to_send": [a for a in anomalies if a["notify"]],
         "market_context": analyze_market(snapshot, cfg, checks),
         "external_context": {
-            "cbr": snapshot.get("external"),
             "weather_status": (snapshot.get("weather") or {}).get("status"),
             "calendar_status": (snapshot.get("calendar") or {}).get("status"),
             "sberindex": snapshot.get("sberindex") or {"status": "missing"},
@@ -243,6 +242,7 @@ def run_analysis(report_date: date, storage="data/prime.sqlite3", cfg: Analytics
 
 def format_summary(result: dict) -> str:
     """Короткая текстовая сводка для консоли и запасного вывода без Telegram."""
+    result = report_view(result)
     day = result["metrics"]["day"]
     week = result["metrics"]["current_week"]
 

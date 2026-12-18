@@ -30,7 +30,6 @@ class CalendarTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch('prime.calendar_api.urlopen', side_effect=URLError('offline')) as request, \
              patch('prime.calendar_api.time.sleep'), \
-             patch('prime.data.fetch_usd_rate', return_value={'status': 'ok'}), \
              patch('prime.data.fetch_weather', return_value={'status': 'ok'}):
             path = Path(directory) / 'data.sqlite3'
             report = date(2026, 8, 24)

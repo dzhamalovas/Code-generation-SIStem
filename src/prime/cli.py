@@ -12,6 +12,8 @@ import sys
 from dotenv import find_dotenv, load_dotenv
 
 from prime.analysis import analyze, write_analysis
+from prime.bot import Bot
+from prime.bot_members import Members
 from prime.config import DatabaseConfigError
 from prime.data import FIRST_REPORT_DATE, LAST_REPORT_DATE, collect_snapshot
 from prime.report_pdf import format_pdf
@@ -19,7 +21,8 @@ from prime.reporting import format_report, write_report
 from prime.market_context import GROCERY_CATEGORY
 from prime.sberindex import SberIndexError, download_weekly, refresh_weekly, report_context, store_vintage
 from prime.storage import read_snapshot_from, write_snapshot
-from prime.telegram import TelegramError, TelegramSettings, deliver_alert, deliver_report, deliver_report_pdf
+from prime.telegram import (TelegramError, TelegramSettings, admin_user_id, bot_token, configured_chat_id,
+                            deliver_alert, deliver_report, deliver_report_pdf)
 from prime.telegram_format import format_telegram_alert, format_telegram_report
 
 
@@ -64,10 +67,9 @@ def log_saved(result: dict) -> None:
         status = check["status"]
         checks[status] = checks.get(status, 0) + 1
     sources = result["external_context"]
-    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. ЦБ %s, погода %s, календарь %s, СберИндекс %s",
+    logger.info("Отчёт за %s сохранён. Данные %s, проверки %s, новых инцидентов %s. Погода %s, календарь %s, СберИндекс %s",
                 result["report_date"], result["data_status"], checks, len(result["alerts_to_send"]),
-                (sources["cbr"] or {}).get("status"), sources["weather_status"], sources["calendar_status"],
-                sources.get("sberindex"))
+                sources["weather_status"], sources["calendar_status"], sources.get("sberindex"))
 
 
 def save_replay_progress(conn: sqlite3.Connection, day: date) -> None:
@@ -146,6 +148,30 @@ def send_telegram(conn: sqlite3.Connection, settings: TelegramSettings, result: 
         raise TelegramError("\n".join(errors))
 
 
+def send_replay_telegram(conn: sqlite3.Connection, token: str, configured_chat: int | None,
+                         result: dict) -> None:
+    recipients = Members(conn).recipients(configured_chat)
+    if not recipients:
+        print("Отчёт сохранён. Получателей рассылки Telegram пока нет.")
+        return
+
+    pdf = None
+    if len(recipients) > 1:
+        try:
+            pdf = format_pdf(result)
+        except Exception as exc:
+            logger.warning("Не удалось подготовить общий PDF (%s)", type(exc).__name__)
+
+    errors = []
+    for chat_id in recipients:
+        try:
+            send_telegram(conn, TelegramSettings(token, chat_id), result, pdf)
+        except TelegramError as exc:
+            errors.append(f"Чат {chat_id} — {exc}")
+    if errors:
+        raise TelegramError("\n".join(errors))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Исторический мониторинг ПРАЙМ")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -161,6 +187,8 @@ def build_parser() -> argparse.ArgumentParser:
     sber = commands.add_parser("sber-sync", help="Сохранить текущую выгрузку СберИндекса")
     sber.add_argument("--file", type=Path, help="Импортировать уже скачанный CSV вместо запроса")
     sber.add_argument("--storage", type=Path, default=Path("data/prime.sqlite3"), help="Путь к SQLite")
+    bot = commands.add_parser("bot", help="Запустить личное меню и приём заявок в Telegram")
+    bot.add_argument("--storage", type=Path, default=Path("data/prime.sqlite3"), help="Путь к SQLite")
     for command in (report, replay_command, backfill):
         command.add_argument("--storage", type=Path, default=Path("data/prime.sqlite3"), help="Путь к SQLite")
         command.add_argument("--schema", default=os.environ.get("PRIME_SCHEMA", "prime"), help="Схема учебной базы")
@@ -195,7 +223,21 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("СберИндекс сохранён: %s строк, время получения %s", saved["rows"], saved["observed_at"])
             print(f"СберИндекс: сохранено {saved['rows']} строк; версия получена {saved['observed_at']}.")
             return 0
-        telegram = TelegramSettings.from_env() if getattr(args, "telegram", False) else None
+        telegram = TelegramSettings.from_env() if args.command == "report" and args.telegram else None
+        replay_token = bot_token() if args.command == "replay" and args.telegram else None
+        replay_chat = configured_chat_id() if replay_token else None
+        if args.command == "bot":
+            token = bot_token()
+            admin = admin_user_id()
+            chat = configured_chat_id()
+            args.storage.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(args.storage)) as conn:
+                print("Бот ПРАЙМ запущен. Для остановки нажмите Ctrl+C.", flush=True)
+                try:
+                    Bot(conn, token, admin, chat).poll()
+                except KeyboardInterrupt:
+                    print("Бот остановлен.")
+            return 0
         args.storage.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(args.storage)) as conn:
             # Одна загрузка на команду, в том числе на весь период backfill.
@@ -224,11 +266,13 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     write_report(args.output, format_report(result))
                 print(f"Отчёт за {result['report_date']} записан в {args.output}.")
-            elif telegram is None:
+            elif telegram is None and replay_token is None:
                 print(format_report(result))
 
             if telegram is not None:
                 send_telegram(conn, telegram, result, pdf)
+            elif replay_token is not None:
+                send_replay_telegram(conn, replay_token, replay_chat, result)
     except argparse.ArgumentTypeError as exc:
         logger.error("Команда %s не запущена из-за настройки даты", args.command)
         print(str(exc), file=sys.stderr)
