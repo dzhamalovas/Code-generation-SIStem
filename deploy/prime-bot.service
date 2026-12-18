@@ -1,0 +1,14 @@
+[Unit]
+Description=PRIME Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=prime
+WorkingDirectory=/home/prime/prime-monitor
+ExecStart=/home/prime/.local/bin/uv run prime bot
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
